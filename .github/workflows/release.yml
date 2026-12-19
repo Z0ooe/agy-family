@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   release:
+    if: github.repository == 'xy-tuoren/agy-family'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

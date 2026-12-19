@@ -1,0 +1,63 @@
+name: Check upstream
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: upstream-check
+jobs:
+  compare:
+    if: github.repository == 'Z0ooe/agy-family' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      number: ${{ steps.compare.outputs.number }}
+    steps:
+      - name: Compare branches and open one review request
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          ahead=$(gh api "repos/$repo/compare/main...xy-tuoren:main" --jq '.ahead_by')
+          echo "Upstream commits pending: $ahead" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$ahead" -eq 0 ]; then exit 0; fi
+          number=$(gh api "repos/$repo/pulls?state=open&base=main&head=xy-tuoren:main" --jq '.[0].number // empty')
+          if [ -z "$number" ]; then
+            number=$(gh api --method POST "repos/$repo/pulls" \
+              -f base=main -f head=xy-tuoren:main -F maintainer_can_modify=false \
+              -f title='同步 AGY-family 上游 main' \
+              -f body='请人工检查差异、数据库迁移和测试结果，使用 Create a merge commit 保留历史。合并不会触发生产部署。' --jq '.number')
+          fi
+          [[ "$number" =~ ^[0-9]+$ ]]
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "Review https://github.com/$repo/pull/$number" >> "$GITHUB_STEP_SUMMARY"
+
+  test-merge:
+    needs: compare
+    if: needs.compare.outputs.number != ''
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ needs.compare.outputs.number }}/merge
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: git rev-parse HEAD
+      - run: npm run version:check
+      - run: npm test
