@@ -7,7 +7,10 @@ Set-Location (Split-Path $PSScriptRoot)
 if (Test-Path D:\Programs\nvm\v24.18.0\node.exe) { $env:Path="D:\Programs\nvm\v24.18.0;$env:Path" }
 $env:WRANGLER_SEND_METRICS='false'
 $env:WRANGLER_HIDE_BANNER='true'
-if ([version](node -p 'process.versions.node') -lt [version]'24.0.0') {throw 'Use Node 24'}
+if ([version](node -p 'process.versions.node') -lt [version]'24.10.0' -or
+    (node -p "typeof require('node:sqlite').DatabaseSync.prototype.setAuthorizer") -cne 'function') {
+    throw 'Use Node 24.10+ with node:sqlite setAuthorizer'
+}
 function Invoke-Git {
     & git @args
     if ($LASTEXITCODE) { throw 'Git check failed' }
@@ -43,7 +46,8 @@ function Test-PendingMigrations {
 }
 
 function Get-D1BackupExpectation {
-    $cutoffMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 365L * 86400000L
+    # Match server-core's 732-day usage_buckets retention with a 1-hour grace window for natural expiry during export.
+    $cutoffMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - (732L * 86400000L - 3600000L)
     $schemaSql = "SELECT type, lower(name) AS name FROM sqlite_schema WHERE type IN ('table','index') AND lower(name) NOT LIKE 'sqlite_%' AND lower(name) NOT LIKE '_cf_%' AND lower(name) NOT LIKE 'cf_%' ORDER BY type, name;"
     $schemaBatches = @(((Invoke-Worker d1 execute DB --remote --json --command $schemaSql) -join [Environment]::NewLine) | ConvertFrom-Json)
     if (!$schemaBatches.Count -or !$schemaBatches[0].success) {

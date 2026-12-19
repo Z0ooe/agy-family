@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { builtinScenarios, runPolicyPreview } from '../maintenance/preview-lock.mjs';
@@ -135,6 +136,7 @@ test('an unlimited pool stays open in percentage-only input, omitted pool input,
     const [row] = runPolicyPreview({
       now: 1_800_000_000_000, members: [{ id: 'A', quota_pct: 25 }],
       settings: { unlimitedQuotaPools: ['thirdParty'] },
+      buckets: null,
       subscriptionUsageByMember: { A: usage },
     });
     assert.equal(bits(row), '000 101 101');
@@ -150,7 +152,7 @@ test('raw --input includes device coverage, applies explicit caps, and ignores f
     bucket_hour_ms: snapshot.now + 3_600_000, input_tokens: 900_000_000, steps: 500,
   });
   snapshot.dropSnapshots = [
-    { pool: 'gemini', mode: 'unattributed', detected_at: snapshot.now + 3_600_000, remaining_pct: 40, drop_pct: 10 },
+    { pool: 'gemini', mode: 'unattributed', detected_at: snapshot.now + 30_000, remaining_pct: 50, drop_pct: 10 },
   ];
   const file = fixture(t, 'raw.json', JSON.stringify(snapshot));
   const result = runNode([cli, '--input', file, '--json']);
@@ -205,12 +207,15 @@ test('the exact Publish.ps1 SQLite check enforces setAuthorizer, full schema/ind
     ${extraTables}
   `;
   const secret = 'private-token@example.invalid';
-  const cutoffMs = 1_780_000_000_000;
+  const nowMs = 1_798_000_000_000;
+  const cutoffMs = nowMs - (732 * 86_400_000 - 3_600_000);
+  const retained500dMs = nowMs - 500 * 86_400_000;
   const good = `PRAGMA defer_foreign_keys=TRUE;\n${tables}\n` +
     `INSERT INTO members VALUES ('${secret}');\n` +
     `INSERT INTO members VALUES ('member-2');\n` +
     `INSERT INTO settings VALUES ('schema_version');\n` +
-    `INSERT INTO usage_buckets VALUES ('${secret}', ${cutoffMs + 3600_000});\n` +
+    `INSERT INTO usage_buckets VALUES ('${secret}', ${nowMs - 3_600_000});\n` +
+    `INSERT INTO usage_buckets VALUES ('member-2', ${retained500dMs});\n` +
     `CREATE INDEX idx_usage_buckets_hour ON usage_buckets (bucket_hour_ms);`;
   const expectMeta = {
     cutoffMs,
@@ -221,17 +226,27 @@ test('the exact Publish.ps1 SQLite check enforces setAuthorizer, full schema/ind
     minCounts: {
       members: 2, settings: 1, member_devices: 0, device_odometers: 0, device_sync_coverage: 0,
       subscription_quotas: 0, quota_pool_changes: 0, quota_solo_baselines: 0, credit_snapshots: 0,
-      device_version_state: 0, usage_buckets: 1,
+      device_version_state: 0, usage_buckets: 2,
     },
   };
   const expectEnv = { AGYF_D1_EXPECT: JSON.stringify(expectMeta) };
   const path = fixture(t, 'backup.sql', good);
   const check = (env = expectEnv, extraArgs = []) => runNode([...extraArgs, '-', path], verifier[1], env);
+
+  // Node < 24.10 (such as Node 22 in CI) lacks DatabaseSync#setAuthorizer and must fail closed privately.
+  if (typeof DatabaseSync.prototype.setAuthorizer !== 'function') {
+    const unsupported = check();
+    assert.equal(unsupported.status, 1);
+    assert.match(unsupported.stderr, /backup restore failed/);
+    assert.ok(!(unsupported.stdout + unsupported.stderr).includes(secret));
+    return;
+  }
+
   const ok = check();
   assert.equal(ok.status, 0, ok.stderr);
   assert.ok(!(ok.stdout + ok.stderr).includes(secret));
 
-  // Missing setAuthorizer (e.g. Node < 24) must fail closed even on valid SQL.
+  // Missing setAuthorizer must fail closed even on valid SQL.
   const stripAuth = `import sqlite from 'node:sqlite'; delete sqlite.DatabaseSync.prototype.setAuthorizer;`;
   const noAuth = check(expectEnv, ['--import', 'data:text/javascript,' + encodeURIComponent(stripAuth)]);
   assert.equal(noAuth.status, 1);
@@ -246,8 +261,9 @@ test('the exact Publish.ps1 SQLite check enforces setAuthorizer, full schema/ind
     good + `INSERT INTO members VALUES ('${secret}'`,
     good + `SELECT "${secret}" FROM missing_table;`,
     good + `\nINSERT INTO usage_buckets VALUES ('absent', ${cutoffMs + 1000});`,
-    // Statement-boundary truncations: missing trailing CREATE INDEX, missing 1 member row, or missing any table.
+    // Statement-boundary truncations: missing trailing CREATE INDEX, missing 500d retained bucket, missing 1 member row, or missing any table.
     good.replace('CREATE INDEX idx_usage_buckets_hour ON usage_buckets (bucket_hour_ms);', ''),
+    good.replace(`INSERT INTO usage_buckets VALUES ('member-2', ${retained500dMs});\n`, ''),
     good.replace("INSERT INTO members VALUES ('member-2');\n", ''),
     ...['members', 'usage_buckets', 'settings', 'web_sessions', 'member_devices', 'device_version_state'].map(
       name => good.replace(new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?["\\[]?${name}["\\]]?`), 'CREATE TABLE other_table'),
@@ -319,7 +335,13 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
     function npm.cmd { $log.Add('version') }
     function node {
       switch ($args[0]) {
-        '-p' { if ($case -eq 'node23') { '23.11.1' } else { '24.18.0' } }
+        '-p' {
+          if ($args[1] -eq 'process.versions.node') {
+            if ($case -eq 'node23') { '23.11.1' } elseif ($case -eq 'node240') { '24.0.0' } else { '24.18.0' }
+          } else {
+            if ($case -eq 'noauth') { 'undefined' } else { 'function' }
+          }
+        }
         '--test' { $log.Add('guard') }
         '-' {
           if (!$env:AGYF_D1_EXPECT) { throw 'Missing AGYF_D1_EXPECT' }
@@ -372,7 +394,7 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
       }
     }
     $results = @{}
-    foreach ($case in 'node23','preview','short','missing','running','failed','empty','flag','unknown','pending','apply','cancelled','corrupt','unhealthy','public') {
+    foreach ($case in 'node23','node240','noauth','preview','short','missing','running','failed','empty','flag','unknown','pending','apply','cancelled','corrupt','unhealthy','public') {
       $global:LASTEXITCODE = 0
       $log = [Collections.Generic.List[string]]::new()
       $approval = switch ($case) { 'preview' { '' } 'short' { 'aaaa' } default { $head } }
@@ -389,7 +411,8 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
   const verified = listed + ' schema counts export restore';
   const deployed = verified + ' deploy health board';
   assert.deepEqual(JSON.parse(output), {
-    node23: 'STOP', preview: dry, short: dry + ' STOP', missing: dry + ' ci STOP',
+    node23: 'STOP', node240: 'STOP', noauth: 'STOP',
+    preview: dry, short: dry + ' STOP', missing: dry + ' ci STOP',
     running: dry + ' ci STOP', failed: dry + ' ci STOP',
     empty: deployed, flag: deployed, unknown: listed + ' STOP', pending: listed,
     apply: verified + ' apply list deploy health board', cancelled: verified + ' apply list STOP',

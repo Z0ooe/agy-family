@@ -60,7 +60,8 @@ export function runPolicyPreview(snapshot, { scenario = 'input', memberId } = {}
   const settings = { ...DEFAULT_SETTINGS, ...snapshot.settings };
   const quotasByPool = resolveFamilyPoolQuotas(members);
   const quotasMap = resolveFamilyQuotas(members);
-  const activeBuckets = buckets.filter(b => !(Number(b?.bucket_hour_ms) > now));
+  if (buckets != null && !Array.isArray(buckets)) throw new Error('Expected buckets to be an array');
+  const activeBuckets = (buckets || []).filter(b => !(Number(b?.bucket_hour_ms) > now));
   const activeDrops = Array.isArray(dropSnapshots)
     ? dropSnapshots.filter(s => !(Number(s?.detected_at) > now))
     : dropSnapshots;

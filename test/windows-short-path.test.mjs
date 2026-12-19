@@ -103,11 +103,7 @@ test('Windows Tier 2 reuses private launchers and replaces an Everyone-writable 
   const afterModifyDir = assertReplaced(nextDir, 'modify access for the current user is insufficient');
   icacls(afterModifyDir, '/grant:r', '*S-1-15-3-1:(OI)(CI)F');
   assertReplaced(afterModifyDir, 'writable AppContainer capability grant is unsafe');
-  assert.equal(
-    readdirSync(isolatedTemp).some((name) => name.startsWith('agyf-')),
-    false,
-    'ACL verification must not write temporary files into TEMP',
-  );
+  assert.deepEqual(readdirSync(isolatedTemp), [], 'ACL verification must not touch TEMP');
 });
 
 test('isPrivateWindowsDacl honors full Get-Acl SDDL, built-in Administrator LA alias, and rejects Deny or non-admin LA', () => {

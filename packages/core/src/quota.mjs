@@ -1213,31 +1213,19 @@ export function isPrivateWindowsDacl(sddl, userSid) {
 }
 
 function verifyPrivateWindowsDirAcl(dir, userSid, env = process.env) {
-  if (process.platform !== 'win32' || !dir || !userSid || /[\r\n\0]/.test(dir)) return false;
+  if (process.platform !== 'win32' || !dir || !userSid || /[*?"\r\n\0]/.test(dir)) return false;
   try {
-    const psExe = resolvePowerShellBinary({ env, platform: 'win32' });
-    if (!psExe) return false;
-    const res = spawnSync(
-      psExe,
-      [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.Security.AccessControl.DirectorySecurity]::new($env:AGYF_ACL_TARGET, 'Access').GetSecurityDescriptorSddlForm('Access')",
-      ],
-      {
-        env: { ...env, AGYF_ACL_TARGET: pathWin32.resolve(dir) },
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 8000,
-      },
-    );
+    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+    const caclsExe = join(sysRoot, 'System32', 'cacls.exe');
+    const res = spawnSync(existsSync(caclsExe) ? caclsExe : 'cacls.exe', [pathWin32.resolve(dir), '/s'], {
+      env,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
     if (res.status !== 0) return false;
-    const sddl = String(res.stdout || '').trim();
-    return !!sddl && isPrivateWindowsDacl(sddl, userSid);
+    const m = /"([^"\r\n]+)"\s*$/.exec(String(res.stdout || '').trim());
+    return !!m && isPrivateWindowsDacl(m[1], userSid);
   } catch {
     return false;
   }
