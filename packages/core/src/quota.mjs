@@ -1100,7 +1100,7 @@ function shQuote(val) {
 // Strict ASCII, whitespace-free, quote-free path check so Go's `exec.Command("cmd", "/c", command)`
 // (`syscall.EscapeArg`) passes the launcher path to `cmd.exe /c` untouched without `\"` escaping (#48).
 // Disallow `/` on real Windows because `cmd.exe /c` treats `/` in unquoted commands as a switch prefix.
-const SAFE_WIN_NATIVE_CMD_PATH_RE = /^[A-Za-z0-9_.:\\-]+$/;
+const SAFE_WIN_NATIVE_CMD_PATH_RE = /^[A-Za-z0-9_.:~\\-]+$/;
 const SAFE_POSIX_SIM_CMD_PATH_RE = /^[A-Za-z0-9_.:\\/-]+$/;
 
 function isSafeWinCmdPath(p) {
@@ -1156,43 +1156,92 @@ function queryWindowsCurrentUserSid(env = process.env) {
   }
 }
 
+function windowsTrusteeSid(trustee, userSid = '') {
+  const sid = trustee.trim().toUpperCase();
+  if (sid === 'SY') return 'S-1-5-18';
+  if (sid === 'BA') return 'S-1-5-32-544';
+  if (sid === 'LA' && /^S-1-5-21-[0-9-]+-500$/i.test(userSid)) return userSid.toUpperCase();
+  return sid;
+}
+
+function isReadOnlyWindowsSddlRights(rights) {
+  if (/^0X[0-9A-F]+$/.test(rights)) {
+    // Allow at most FILE_GENERIC_READ | FILE_GENERIC_EXECUTE (0x1200a9); reject any write, delete, or ACL-change bit.
+    return (BigInt(rights) & ~0x1200a9n) === 0n;
+  }
+  if (!rights || rights.length % 2 !== 0) return false;
+  const tokens = rights.match(/../g) || [];
+  return tokens.length > 0 && tokens.every((t) => ['GR', 'GX', 'FR', 'FX', 'RC', 'SY'].includes(t));
+}
+
+export function isPrivateWindowsDacl(sddl, userSid) {
+  // Validate the entire line before iterating so an incomplete or stray ACE cannot be skipped.
+  const dacl = /^D:((?:P|AR|AI)*)(?:\([^()]+\)){2,}$/.exec(sddl);
+  if (!dacl?.[1].includes('P')) return false;
+
+  const user = windowsTrusteeSid(userSid);
+  const allowed = new Set(['S-1-5-18', 'S-1-5-32-544', user]);
+  let userHasFullControl = false;
+  for (const [, body] of sddl.matchAll(/\(([^)]+)\)/g)) {
+    const fields = body.toUpperCase().split(';');
+    if (fields.length !== 6) return false;
+    const [type, aceFlags, rights, , , trustee] = fields;
+    const flags = aceFlags.match(/../g) || [];
+    if (aceFlags.length % 2 || flags.includes('ID') || type !== 'A') return false;
+
+    const sid = windowsTrusteeSid(trustee, user);
+    if (!allowed.has(sid)) {
+      if (!/^S-1-15-3-[0-9-]+$/i.test(sid) || !isReadOnlyWindowsSddlRights(rights)) return false;
+      continue;
+    }
+    // An inherit-only grant applies to children, not to the launcher directory itself.
+    if (sid === user && !flags.includes('IO') && /^(?:[A-Z]{2})*(?:FA|GA)/.test(rights)) {
+      userHasFullControl = true;
+    }
+  }
+  return userHasFullControl;
+}
+
 function verifyPrivateWindowsDirAcl(dir, userSid, env = process.env) {
   if (process.platform !== 'win32' || !dir || !userSid) return false;
+  let tempDir;
   try {
+    tempDir = mkdtempSync(join(tmpdir(), 'agyf-acl-'));
+    const aclFile = join(tempDir, 'acl.txt');
     const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
     const icaclsExe = join(sysRoot, 'System32', 'icacls.exe');
-    const res = spawnSync(existsSync(icaclsExe) ? icaclsExe : 'icacls.exe', [dir], {
+    const res = spawnSync(existsSync(icaclsExe) ? icaclsExe : 'icacls.exe', [dir, '/save', aclFile], {
       env,
-      encoding: 'utf8',
       windowsHide: true,
       timeout: 5000,
     });
     if (res.status !== 0) return false;
-    const rawOut = String(res.stdout || '');
-    const aceBody = rawOut.startsWith(dir) ? rawOut.slice(dir.length) : rawOut;
-    // Locale-independent verification: after `/inheritance:r` + 3 `/grant:r` SIDs (`SYSTEM`, `Administrators`,
-    // `userSid` — or 2 if `userSid` is an elevated built-in account), zero `(I)` inherited ACE tokens may exist
-    // and total `:(` ACE entries must be strictly 2..3.
-    if (/\(I\)/i.test(aceBody)) return false;
-    const aceCount = (aceBody.match(/:\(/g) || []).length;
-    if (aceCount < 2 || aceCount > 3) return false;
-    return true;
+    const saved = readFileSync(aclFile, 'utf16le').replace(/^\uFEFF/, '');
+    const sddl = saved.split(/\r?\n/).find(line => line.startsWith('D:'));
+    return !!sddl && isPrivateWindowsDacl(sddl, userSid);
   } catch {
     return false;
+  } finally {
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    }
   }
 }
 
 function queryWindowsShortDirPath(targetDir, env = process.env) {
-  if (process.platform !== 'win32' || !targetDir) return '';
+  if (process.platform !== 'win32' || !targetDir || /["\r\n]/.test(targetDir)) return '';
   try {
     const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
     const cmdExe = join(sysRoot, 'System32', 'cmd.exe');
     const res = spawnSync(
       existsSync(cmdExe) ? cmdExe : 'cmd.exe',
-      ['/d', '/c', 'for %I in ("%AGYF_SHORT_TARGET%") do @echo %~sI'],
+      ['/d', '/v:off', '/u', '/c', 'for %I in ("%AGYF_SHORT_TARGET%") do @echo %~sI'],
       {
         env: { ...env, AGYF_SHORT_TARGET: targetDir },
-        encoding: 'utf8',
+        windowsVerbatimArguments: true,
+        encoding: 'utf16le',
         windowsHide: true,
         timeout: 5000,
       },
@@ -1200,7 +1249,7 @@ function queryWindowsShortDirPath(targetDir, env = process.env) {
     if (res.status !== 0) return '';
     const shortDir = String(res.stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
     if (!shortDir || !isSafeWinCmdPath(shortDir)) return '';
-    if (realpathSync(shortDir).toLowerCase() !== realpathSync(targetDir).toLowerCase()) return '';
+    if (realpathSync.native(shortDir).toLowerCase() !== realpathSync.native(targetDir).toLowerCase()) return '';
     return shortDir;
   } catch {
     return '';
@@ -1228,7 +1277,7 @@ export function resolveWindowsLauncherDir({ home = homedir(), env = process.env 
         cachedMeta.dir &&
         isSafeWinCmdPath(cachedMeta.dir) &&
         existsSync(cachedMeta.dir) &&
-        realpathSync(cachedMeta.dir).toLowerCase() === realpathSync(primaryDir).toLowerCase()
+        realpathSync.native(cachedMeta.dir).toLowerCase() === realpathSync.native(primaryDir).toLowerCase()
       ) {
         return cachedMeta.dir;
       }
@@ -1241,7 +1290,7 @@ export function resolveWindowsLauncherDir({ home = homedir(), env = process.env 
   }
 
   // Tier 2: When 8.3 short names are unavailable (or in cross-platform POSIX unit tests simulating spaced/Unicode home),
-  // allocate a random unguessable directory and lock down its DACL exclusively to SYSTEM, Administrators, and current user SID.
+  // grant SYSTEM, Administrators, and the current user access to a random directory and verify any extra grants.
   if (process.platform !== 'win32') {
     if (
       cachedMeta?.kind === 'private' &&
@@ -1346,7 +1395,7 @@ export function buildWindowsCmdBatchContent(executable, inlineEval, { launcherDi
       let reuse = false;
       if (lstatSync(juncDir, { throwIfNoEntry: false })) {
         try {
-          reuse = realpathSync(juncDir).toLowerCase() === realpathSync(targetDir).toLowerCase();
+          reuse = realpathSync.native(juncDir).toLowerCase() === realpathSync.native(targetDir).toLowerCase();
         } catch {
           reuse = false;
         }

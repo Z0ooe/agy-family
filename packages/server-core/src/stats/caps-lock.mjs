@@ -420,6 +420,13 @@ export function evaluateMemberLockState({
       const canProvisionalLock = (pool, poolZero) => {
         if (poolZero) return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: true });
         if (isPoolUnattributed(pool)) return false;
+        // Offline peers can inflate a first-week estimate. Require Ultra's cycle USD floor for the member's exact share.
+        const exactShare = Number(pool?.rawQuotaPct ?? pool?.quotaPct);
+        if (/\bultra\b/i.test(String(pool?.planTier || '')) && Number.isFinite(exactShare) && exactShare > 0) {
+          const ultraQuotaFloorUsd = Math.max(5.0, exactShare * 0.7);
+          const exactUsd = Number(pool?.rawMemberUsd ?? pool?.memberUsd) || 0;
+          if (exactUsd + 1e-9 < ultraQuotaFloorUsd) return false;
+        }
         return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: false });
       };
       const gLockable = gOver && (!gProvisional || canProvisionalLock(gPool, gZero));

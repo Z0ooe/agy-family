@@ -1163,8 +1163,8 @@ export function computeSubscriptionQuotaAllocation({
     const parts = computeBucketCostParts(b, settings);
     return parts.inputUsd + parts.outputUsd + parts.cacheReadUsd;
   };
-  const planTier = masterSubscriptionQuota?.planTier || '';
-  const isUltraTier = /\bultra\b/i.test(String(planTier));
+  const planTier = String(masterSubscriptionQuota?.planTier || '');
+  const isUltraTier = /\bultra\b/i.test(planTier);
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,
     classify: classifyModel, costOf });
 
@@ -1313,7 +1313,7 @@ export function computeSubscriptionQuotaAllocation({
       const quotaPct = roundQuotaDisplayPct(quota);
       const unlimited = unlimitedPools.has(poolKey);
       const w = windows[key];
-      if (!w) return { available: false, poolKey, quotaPct, isAutoQuota, unlimited };
+      if (!w) return { available: false, poolKey, planTier, quotaPct, rawQuotaPct: quota, isAutoQuota, unlimited };
       const { info, totals, usage } = w;
       const uMeta = poolUnattributedMeta[poolKey] || {
         consumed: roundPct(100 - info.remainingPct),
@@ -1363,12 +1363,12 @@ export function computeSubscriptionQuotaAllocation({
               ? 'warn'
               : 'ok';
       const pendingMembers = !unlimited && provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
-      return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
+      return { available: true, poolKey, planTier, quotaPct, rawQuotaPct: quota, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, pendingCoveragePct: uMeta.pendingCoveragePct,
         unattributedSuspected: uMeta.unattributedSuspected,
         quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
-        memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
+        memberUsd: roundUsd(memberUsage.usd), rawMemberUsd: memberUsage.usd, memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
     };
     const gemini = evaluatePool('gemini', 'gemini-weekly');
