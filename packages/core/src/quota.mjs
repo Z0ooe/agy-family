@@ -1175,14 +1175,24 @@ function isReadOnlyWindowsSddlRights(rights) {
 }
 
 export function isPrivateWindowsDacl(sddl, userSid) {
-  // Validate the entire line before iterating so an incomplete or stray ACE cannot be skipped.
-  const dacl = /^D:((?:P|AR|AI)*)(?:\([^()]+\)){2,}$/.exec(sddl);
+  const raw = String(sddl || '').trim();
+  const sections = raw ? raw.split(/(?=[OGDS]:)/) : [];
+  if (!sections.length || sections.some((part) => !/^[OGDS]:/.test(part))) return false;
+  const seenHeaders = new Set();
+  for (const part of sections) {
+    const hdr = part[0];
+    if (seenHeaders.has(hdr)) return false;
+    seenHeaders.add(hdr);
+  }
+  const daclLine = sections.find((part) => part.startsWith('D:')) || '';
+  // Validate the entire DACL section before iterating so an incomplete or stray ACE cannot be skipped.
+  const dacl = /^D:((?:P|AR|AI)*)(?:\([^()]+\)){2,}$/.exec(daclLine);
   if (!dacl?.[1].includes('P')) return false;
 
   const user = windowsTrusteeSid(userSid);
   const allowed = new Set(['S-1-5-18', 'S-1-5-32-544', user]);
   let userHasFullControl = false;
-  for (const [, body] of sddl.matchAll(/\(([^)]+)\)/g)) {
+  for (const [, body] of daclLine.matchAll(/\(([^)]+)\)/g)) {
     const fields = body.toUpperCase().split(';');
     if (fields.length !== 6) return false;
     const [type, aceFlags, rights, , , trustee] = fields;
@@ -1203,30 +1213,33 @@ export function isPrivateWindowsDacl(sddl, userSid) {
 }
 
 function verifyPrivateWindowsDirAcl(dir, userSid, env = process.env) {
-  if (process.platform !== 'win32' || !dir || !userSid) return false;
-  let tempDir;
+  if (process.platform !== 'win32' || !dir || !userSid || /[\r\n\0]/.test(dir)) return false;
   try {
-    tempDir = mkdtempSync(join(tmpdir(), 'agyf-acl-'));
-    const aclFile = join(tempDir, 'acl.txt');
-    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
-    const icaclsExe = join(sysRoot, 'System32', 'icacls.exe');
-    const res = spawnSync(existsSync(icaclsExe) ? icaclsExe : 'icacls.exe', [dir, '/save', aclFile], {
-      env,
-      windowsHide: true,
-      timeout: 5000,
-    });
+    const psExe = resolvePowerShellBinary({ env, platform: 'win32' });
+    if (!psExe) return false;
+    const res = spawnSync(
+      psExe,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.Security.AccessControl.DirectorySecurity]::new($env:AGYF_ACL_TARGET, 'Access').GetSecurityDescriptorSddlForm('Access')",
+      ],
+      {
+        env: { ...env, AGYF_ACL_TARGET: pathWin32.resolve(dir) },
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 8000,
+      },
+    );
     if (res.status !== 0) return false;
-    const saved = readFileSync(aclFile, 'utf16le').replace(/^\uFEFF/, '');
-    const sddl = saved.split(/\r?\n/).find(line => line.startsWith('D:'));
+    const sddl = String(res.stdout || '').trim();
     return !!sddl && isPrivateWindowsDacl(sddl, userSid);
   } catch {
     return false;
-  } finally {
-    if (tempDir) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true });
-      } catch {}
-    }
   }
 }
 

@@ -26,8 +26,10 @@ function fixture(t, name, text) {
   return file;
 }
 
-function runNode(args, input) {
-  const result = spawnSync(process.execPath, args, { input, cwd: root, encoding: 'utf8', timeout: 15_000 });
+function runNode(args, input, extraEnv = {}) {
+  const result = spawnSync(process.execPath, args, {
+    input, cwd: root, encoding: 'utf8', timeout: 15_000, env: { ...process.env, ...extraEnv },
+  });
   assert.ifError(result.error);
   return result;
 }
@@ -139,14 +141,23 @@ test('an unlimited pool stays open in percentage-only input, omitted pool input,
   }
 });
 
-test('raw --input includes device coverage and applies explicit caps, even at a historical now', t => {
+test('raw --input includes device coverage, applies explicit caps, and ignores future buckets/drops after historical now', t => {
   const { snapshot } = builtinScenarios().find(s => s.scenario === 'peer-heavy');
+  snapshot.members[0].daily_cap_usd = 500;
   snapshot.members[1].daily_cap_usd = 1;
+  snapshot.buckets.push({
+    member_id: 'A', device_id: 'A', model: 'Claude Opus 4.6',
+    bucket_hour_ms: snapshot.now + 3_600_000, input_tokens: 900_000_000, steps: 500,
+  });
+  snapshot.dropSnapshots = [
+    { pool: 'gemini', mode: 'unattributed', detected_at: snapshot.now + 3_600_000, remaining_pct: 40, drop_pct: 10 },
+  ];
   const file = fixture(t, 'raw.json', JSON.stringify(snapshot));
   const result = runNode([cli, '--input', file, '--json']);
   assert.equal(result.status, 0, result.stderr);
   const { rows } = JSON.parse(result.stdout);
   assert.deepEqual(rows.map(bits), ['000 101 000', '000 111 111']);
+  assert.equal(rows[0].policies['auto-lock'].source, 'auto-quota');
   assert.equal(rows[1].policies['auto-lock+requireFullSync'].source, 'auto-cap');
 });
 
@@ -173,30 +184,75 @@ test('invalid JSON and ambiguous modes fail without echoing snapshot contents', 
   }
 });
 
-test('the exact Publish.ps1 SQLite check restores D1 SQL and blocks incomplete or invalid exports privately', t => {
+test('the exact Publish.ps1 SQLite check enforces setAuthorizer, full schema/index parity, row floors, and fails privately', t => {
   const verifier = publish.match(/@'\r?\n([\s\S]+?)\r?\n'@ \| node - \$Path/);
   assert.ok(verifier, 'inline backup verifier');
+  const allTables = [
+    'settings', 'members', 'usage_buckets', 'credit_snapshots', 'alert_log',
+    'device_odometers', 'integrity_events', 'member_devices', 'subscription_quotas',
+    'web_tickets', 'web_sessions', 'auth_failures', 'device_sync_coverage',
+    'quota_pool_changes', 'quota_drop_snapshots', 'quota_solo_baselines',
+    'quota_solo_samples', 'device_version_state',
+  ];
+  const extraTables = allTables
+    .filter(n => !['members', 'usage_buckets', 'settings'].includes(n))
+    .map(n => `CREATE TABLE ${n} (id TEXT PRIMARY KEY);`)
+    .join('\n');
   const tables = `
     CREATE TABLE IF NOT EXISTS "members" (id TEXT PRIMARY KEY);
-    CREATE TABLE usage_buckets (member_id TEXT REFERENCES members(id));
+    CREATE TABLE usage_buckets (member_id TEXT REFERENCES members(id), bucket_hour_ms INTEGER NOT NULL);
     CREATE TABLE [settings] (key TEXT);
+    ${extraTables}
   `;
   const secret = 'private-token@example.invalid';
-  const good = `PRAGMA defer_foreign_keys=TRUE; BEGIN TRANSACTION; ${tables}
-    INSERT INTO usage_buckets VALUES ('${secret}'); INSERT INTO members VALUES ('${secret}'); COMMIT;`;
+  const cutoffMs = 1_780_000_000_000;
+  const good = `PRAGMA defer_foreign_keys=TRUE;\n${tables}\n` +
+    `INSERT INTO members VALUES ('${secret}');\n` +
+    `INSERT INTO members VALUES ('member-2');\n` +
+    `INSERT INTO settings VALUES ('schema_version');\n` +
+    `INSERT INTO usage_buckets VALUES ('${secret}', ${cutoffMs + 3600_000});\n` +
+    `CREATE INDEX idx_usage_buckets_hour ON usage_buckets (bucket_hour_ms);`;
+  const expectMeta = {
+    cutoffMs,
+    objects: [
+      ...allTables.map(name => ({ type: 'table', name })),
+      { type: 'index', name: 'idx_usage_buckets_hour' },
+    ],
+    minCounts: {
+      members: 2, settings: 1, member_devices: 0, device_odometers: 0, device_sync_coverage: 0,
+      subscription_quotas: 0, quota_pool_changes: 0, quota_solo_baselines: 0, credit_snapshots: 0,
+      device_version_state: 0, usage_buckets: 1,
+    },
+  };
+  const expectEnv = { AGYF_D1_EXPECT: JSON.stringify(expectMeta) };
   const path = fixture(t, 'backup.sql', good);
-  const check = () => runNode(['-', path], verifier[1]);
+  const check = (env = expectEnv, extraArgs = []) => runNode([...extraArgs, '-', path], verifier[1], env);
   const ok = check();
   assert.equal(ok.status, 0, ok.stderr);
   assert.ok(!(ok.stdout + ok.stderr).includes(secret));
+
+  // Missing setAuthorizer (e.g. Node < 24) must fail closed even on valid SQL.
+  const stripAuth = `import sqlite from 'node:sqlite'; delete sqlite.DatabaseSync.prototype.setAuthorizer;`;
+  const noAuth = check(expectEnv, ['--import', 'data:text/javascript,' + encodeURIComponent(stripAuth)]);
+  assert.equal(noAuth.status, 1);
+  assert.match(noAuth.stderr, /backup restore failed/);
+
+  // Missing AGYF_D1_EXPECT must fail closed.
+  assert.equal(check({ AGYF_D1_EXPECT: '' }).status, 1);
+
   for (const sql of [
-    '', '  ', good.replace('COMMIT;', ''), good + '\0ignored',
+    '', '  ', `BEGIN TRANSACTION; ${good}`, good + '\0ignored',
     `BEGIN TRANSACTION; ${tables} COMMIT;`,
-    good + `INSERT INTO members VALUES ('${secret}';`,
+    good + `INSERT INTO members VALUES ('${secret}'`,
     good + `SELECT "${secret}" FROM missing_table;`,
-    good + "INSERT INTO usage_buckets VALUES ('absent');",
-    ...['members', 'usage_buckets', 'settings'].map(name => tables.replace(name, 'other_table')),
-    `${tables} DROP TABLE settings; CREATE VIEW settings AS SELECT id FROM members;`,
+    good + `\nINSERT INTO usage_buckets VALUES ('absent', ${cutoffMs + 1000});`,
+    // Statement-boundary truncations: missing trailing CREATE INDEX, missing 1 member row, or missing any table.
+    good.replace('CREATE INDEX idx_usage_buckets_hour ON usage_buckets (bucket_hour_ms);', ''),
+    good.replace("INSERT INTO members VALUES ('member-2');\n", ''),
+    ...['members', 'usage_buckets', 'settings', 'web_sessions', 'member_devices', 'device_version_state'].map(
+      name => good.replace(new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?["\\[]?${name}["\\]]?`), 'CREATE TABLE other_table'),
+    ),
+    `${good}\nDROP TABLE settings; CREATE VIEW settings AS SELECT id FROM members;`,
   ]) {
     writeFileSync(path, sql);
     const result = check();
@@ -263,9 +319,13 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
     function npm.cmd { $log.Add('version') }
     function node {
       switch ($args[0]) {
-        '-p' { '24.18.0' }
+        '-p' { if ($case -eq 'node23') { '23.11.1' } else { '24.18.0' } }
         '--test' { $log.Add('guard') }
-        '-' { $log.Add('restore'); if ($case -eq 'corrupt') { $global:LASTEXITCODE = 1 } }
+        '-' {
+          if (!$env:AGYF_D1_EXPECT) { throw 'Missing AGYF_D1_EXPECT' }
+          $log.Add('restore')
+          if ($case -eq 'corrupt') { $global:LASTEXITCODE = 1 }
+        }
         default { throw 'Unexpected node call' }
       }
     }
@@ -298,11 +358,21 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
         'd1 export DB --remote --output backup.sql' { $log.Add('export') }
         'd1 migrations apply DB --remote' { $log.Add('apply') }
         'deploy --keep-vars' { $log.Add('deploy') }
-        default { throw 'Unexpected Wrangler arguments' }
+        default {
+          if (($args[2..6] -join ' ') -eq 'd1 execute DB --remote --json') {
+            if ($args[8] -match 'sqlite_schema') {
+              $log.Add('schema')
+              '[{"success":true,"results":[{"type":"table","name":"members"},{"type":"table","name":"usage_buckets"},{"type":"table","name":"settings"},{"type":"table","name":"web_sessions"},{"type":"index","name":"idx_usage_buckets_hour"}]}]'
+            } else {
+              $log.Add('counts')
+              '[{"success":true,"results":[{"members":1,"usage_buckets":1,"settings":1}]}]'
+            }
+          } else { throw 'Unexpected Wrangler arguments' }
+        }
       }
     }
     $results = @{}
-    foreach ($case in 'preview','short','missing','running','failed','empty','flag','unknown','pending','apply','cancelled','corrupt','unhealthy','public') {
+    foreach ($case in 'node23','preview','short','missing','running','failed','empty','flag','unknown','pending','apply','cancelled','corrupt','unhealthy','public') {
       $global:LASTEXITCODE = 0
       $log = [Collections.Generic.List[string]]::new()
       $approval = switch ($case) { 'preview' { '' } 'short' { 'aaaa' } default { $head } }
@@ -316,10 +386,11 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
   if (output === undefined) return;
   const dry = 'version guard dry';
   const listed = dry + ' ci history list';
-  const verified = listed + ' export restore';
+  const verified = listed + ' schema counts export restore';
   const deployed = verified + ' deploy health board';
   assert.deepEqual(JSON.parse(output), {
-    preview: dry, short: dry + ' STOP', missing: dry + ' ci STOP', running: dry + ' ci STOP', failed: dry + ' ci STOP',
+    node23: 'STOP', preview: dry, short: dry + ' STOP', missing: dry + ' ci STOP',
+    running: dry + ' ci STOP', failed: dry + ' ci STOP',
     empty: deployed, flag: deployed, unknown: listed + ' STOP', pending: listed,
     apply: verified + ' apply list deploy health board', cancelled: verified + ' apply list STOP',
     corrupt: verified + ' STOP', unhealthy: verified + ' deploy health STOP', public: deployed + ' STOP',

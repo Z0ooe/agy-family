@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, toNamespacedPath } from 'node:path';
+import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import test from 'node:test';
 import { buildWindowsCmdBatchContent, isPrivateWindowsDacl, resolveWindowsLauncherDir } from '../packages/core/src/quota.mjs';
 
@@ -54,7 +54,9 @@ test('Windows Tier 2 reuses private launchers and replaces an Everyone-writable 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = toNamespacedPath(join(root, 'Author Software 我'));
   const fallbackRoot = join(root, 'fallback');
-  const env = { ...process.env, AGY_WIN_LAUNCHER_FALLBACK_ROOT: fallbackRoot };
+  const isolatedTemp = resolve(root, 'temp');
+  mkdirSync(isolatedTemp, { recursive: true });
+  const env = { ...process.env, AGY_WIN_LAUNCHER_FALLBACK_ROOT: fallbackRoot, TEMP: isolatedTemp, TMP: isolatedTemp };
   const metaFile = join(home, '.config', 'agy-family', 'win-launcher.json');
   const resolveDir = () => resolveWindowsLauncherDir({ home, env });
   const icacls = (...args) => execFileSync('icacls.exe', args, { windowsHide: true, timeout: 5000 });
@@ -101,12 +103,31 @@ test('Windows Tier 2 reuses private launchers and replaces an Everyone-writable 
   const afterModifyDir = assertReplaced(nextDir, 'modify access for the current user is insufficient');
   icacls(afterModifyDir, '/grant:r', '*S-1-15-3-1:(OI)(CI)F');
   assertReplaced(afterModifyDir, 'writable AppContainer capability grant is unsafe');
+  assert.equal(
+    readdirSync(isolatedTemp).some((name) => name.startsWith('agyf-')),
+    false,
+    'ACL verification must not write temporary files into TEMP',
+  );
 });
 
-test('isPrivateWindowsDacl honors built-in Administrator LA alias and rejects Deny or non-admin LA', () => {
+test('isPrivateWindowsDacl honors full Get-Acl SDDL, built-in Administrator LA alias, and rejects Deny or non-admin LA', () => {
   const adminSid = 'S-1-5-21-100-200-300-500';
   const normalSid = 'S-1-5-21-100-200-300-1002';
   assert.equal(isPrivateWindowsDacl('D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)', adminSid), true);
+  assert.equal(
+    isPrivateWindowsDacl(
+      `O:${normalSid}G:${normalSid}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${normalSid})S:(AU;FA;FA;;;WD)`,
+      normalSid,
+    ),
+    true,
+  );
+  assert.equal(
+    isPrivateWindowsDacl(
+      `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${normalSid})D:P(A;OICI;FA;;;WD)`,
+      normalSid,
+    ),
+    false,
+  );
   assert.equal(isPrivateWindowsDacl('D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)', normalSid), false);
   assert.equal(
     isPrivateWindowsDacl(`D:PAI(D;;FA;;;${normalSid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${normalSid})`, normalSid),

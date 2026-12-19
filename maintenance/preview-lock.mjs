@@ -60,11 +60,15 @@ export function runPolicyPreview(snapshot, { scenario = 'input', memberId } = {}
   const settings = { ...DEFAULT_SETTINGS, ...snapshot.settings };
   const quotasByPool = resolveFamilyPoolQuotas(members);
   const quotasMap = resolveFamilyQuotas(members);
+  const activeBuckets = buckets.filter(b => !(Number(b?.bucket_hour_ms) > now));
+  const activeDrops = Array.isArray(dropSnapshots)
+    ? dropSnapshots.filter(s => !(Number(s?.detected_at) > now))
+    : dropSnapshots;
   const allocation = subscriptionUsageByMember ? null : computeSubscriptionQuotaAllocation({
-    membersRaw: members, masterSubscriptionQuota, buckets, devices, changes, dropSnapshots,
-    quotasByPool, quotasMap, settings, now,
+    membersRaw: members, masterSubscriptionQuota, buckets: activeBuckets, devices, changes,
+    dropSnapshots: activeDrops, quotasByPool, quotasMap, settings, now,
   });
-  const caps = new Map(members.map(m => [m.id, computeMemberCapsFromBuckets(buckets, m, settings, now)]));
+  const caps = new Map(members.map(m => [m.id, computeMemberCapsFromBuckets(activeBuckets, m, settings, now)]));
   const totalUsd = [...caps.values()].reduce((sum, c) => sum + c.dailyUsedUsd, 0);
   return members.filter(m => memberId === undefined || m.id === memberId).map(member => {
     const { id } = member;

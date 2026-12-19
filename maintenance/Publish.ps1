@@ -7,7 +7,7 @@ Set-Location (Split-Path $PSScriptRoot)
 if (Test-Path D:\Programs\nvm\v24.18.0\node.exe) { $env:Path="D:\Programs\nvm\v24.18.0;$env:Path" }
 $env:WRANGLER_SEND_METRICS='false'
 $env:WRANGLER_HIDE_BANNER='true'
-if ([version](node -p 'process.versions.node') -lt [version]'22.13.0') {throw 'Use Node 24'}
+if ([version](node -p 'process.versions.node') -lt [version]'24.0.0') {throw 'Use Node 24'}
 function Invoke-Git {
     & git @args
     if ($LASTEXITCODE) { throw 'Git check failed' }
@@ -42,29 +42,89 @@ function Test-PendingMigrations {
     return $pending
 }
 
-function Assert-D1Backup([string]$Path) {
+function Get-D1BackupExpectation {
+    $cutoffMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 365L * 86400000L
+    $schemaSql = "SELECT type, lower(name) AS name FROM sqlite_schema WHERE type IN ('table','index') AND lower(name) NOT LIKE 'sqlite_%' AND lower(name) NOT LIKE '_cf_%' AND lower(name) NOT LIKE 'cf_%' ORDER BY type, name;"
+    $schemaBatches = @(((Invoke-Worker d1 execute DB --remote --json --command $schemaSql) -join [Environment]::NewLine) | ConvertFrom-Json)
+    if (!$schemaBatches.Count -or !$schemaBatches[0].success) {
+        throw 'Failed to query remote D1 schema'
+    }
+    $objects = @($schemaBatches[0].results)
+    $tables = @($objects | Where-Object { $_.type -eq 'table' } | ForEach-Object { [string]$_.name })
+    foreach ($core in 'members', 'usage_buckets', 'settings') {
+        if ($tables -notcontains $core) { throw "Remote D1 missing core table: $core" }
+    }
+    $ephemeral = @('web_tickets', 'web_sessions', 'auth_failures', 'alert_log', 'quota_drop_snapshots', 'quota_solo_samples', 'integrity_events')
+    $selectCols = [Collections.Generic.List[string]]::new()
+    foreach ($tbl in $tables) {
+        if ($tbl -cnotmatch '\A[a-z0-9_]+\z') { throw "Unsafe D1 table identifier: $tbl" }
+        if ($tbl -eq 'usage_buckets') {
+            $selectCols.Add("(SELECT COUNT(*) FROM `"usage_buckets`" WHERE bucket_hour_ms >= $cutoffMs) AS `"usage_buckets`"")
+        } elseif ($ephemeral -notcontains $tbl) {
+            $selectCols.Add("(SELECT COUNT(*) FROM `"$tbl`") AS `"$tbl`"")
+        }
+    }
+    $countSql = 'SELECT ' + ($selectCols -join ', ') + ';'
+    $countBatches = @(((Invoke-Worker d1 execute DB --remote --json --command $countSql) -join [Environment]::NewLine) | ConvertFrom-Json)
+    if (!$countBatches.Count -or !$countBatches[0].success -or !@($countBatches[0].results).Count) {
+        throw 'Failed to query remote D1 row counts'
+    }
+    return (@{
+        cutoffMs = $cutoffMs
+        objects = $objects
+        minCounts = @($countBatches[0].results)[0]
+    } | ConvertTo-Json -Depth 6 -Compress)
+}
+
+function Assert-D1Backup([string]$Path, [string]$ExpectJson) {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf) -or (Get-Item -LiteralPath $Path).Length -lt 1) {
         throw 'Missing or empty D1 backup'
     }
-    # Keep the SQL and SQLite diagnostics out of process arguments and publish logs.
-    @'
+    $env:AGYF_D1_EXPECT = $ExpectJson
+    try {
+        # Keep the SQL and SQLite diagnostics out of process arguments and publish logs.
+        @'
 const { readFileSync } = require('node:fs');
 const { DatabaseSync, constants } = require('node:sqlite');
 const db = new DatabaseSync(':memory:', { enableForeignKeyConstraints: false });
 try {
+  if (typeof db.setAuthorizer !== 'function') throw Error();
   const sql = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(process.argv[2]));
-  if (!sql.trim() || sql.includes('\0')) throw Error();
-  db.setAuthorizer?.(action => action === constants.SQLITE_ATTACH ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  if (!sql.trim() || sql.includes('\0') || !/;\s*$/.test(sql)) throw Error();
+  const rawExpect = process.env.AGYF_D1_EXPECT || '';
+  if (!rawExpect) throw Error();
+  const expectMeta = JSON.parse(rawExpect);
+  if (!Array.isArray(expectMeta.objects) || !expectMeta.objects.length || !expectMeta.minCounts || typeof expectMeta.minCounts !== 'object') {
+    throw Error();
+  }
+  const cutoffMs = Number(expectMeta.cutoffMs);
+  if (!Number.isFinite(cutoffMs)) throw Error();
+  db.setAuthorizer(action => action === constants.SQLITE_ATTACH ? constants.SQLITE_DENY : constants.SQLITE_OK);
   db.exec(sql);
   // BEGIN fails if a truncated dump left a transaction or savepoint open.
   db.exec('BEGIN; ROLLBACK;');
-  const requiredTables = ['members', 'usage_buckets', 'settings'];
-  const tables = new Set(
-    db.prepare("SELECT lower(name) AS name FROM main.sqlite_schema WHERE type = 'table'").all().map(t => t.name),
-  );
-  if (!requiredTables.every(name => tables.has(name))) throw Error();
-  // Active production boards always hold at least the manager/member or persisted settings rows;
-  // reject DDL-only or post-schema-truncated dumps that exported zero rows across core tables.
+  const coreTables = ['members', 'usage_buckets', 'settings'];
+  const schemaRows = db.prepare(
+    "SELECT type, lower(name) AS name FROM main.sqlite_schema WHERE type IN ('table', 'index')",
+  ).all();
+  const tables = new Set(schemaRows.filter(r => r.type === 'table').map(r => r.name));
+  const indexes = new Set(schemaRows.filter(r => r.type === 'index').map(r => r.name));
+  if (!coreTables.every(name => tables.has(name))) throw Error();
+  for (const obj of expectMeta.objects) {
+    const name = String(obj?.name || '').toLowerCase();
+    if (!name || (obj.type !== 'table' && obj.type !== 'index')) throw Error();
+    if (obj.type === 'table' && !tables.has(name)) throw Error();
+    if (obj.type === 'index' && !indexes.has(name)) throw Error();
+  }
+  for (const [tbl, rawMin] of Object.entries(expectMeta.minCounts)) {
+    if (!/^[a-z0-9_]+$/.test(tbl) || !tables.has(tbl)) throw Error();
+    const minVal = Number(rawMin);
+    if (!Number.isInteger(minVal) || minVal < 0) throw Error();
+    const actual = tbl === 'usage_buckets'
+      ? db.prepare('SELECT COUNT(*) AS n FROM "usage_buckets" WHERE bucket_hour_ms >= ?').get(cutoffMs).n
+      : db.prepare(`SELECT COUNT(*) AS n FROM "${tbl}"`).get().n;
+    if (actual < minVal) throw Error();
+  }
   const rowCount =
     db.prepare('SELECT COUNT(*) AS n FROM members').get().n +
     db.prepare('SELECT COUNT(*) AS n FROM settings').get().n;
@@ -77,7 +137,10 @@ try {
   db.close();
 }
 '@ | node - $Path
-    if ($LASTEXITCODE) { throw 'D1 backup restore failed' }
+        if ($LASTEXITCODE) { throw 'D1 backup restore failed' }
+    } finally {
+        Remove-Item Env:AGYF_D1_EXPECT -ErrorAction SilentlyContinue
+    }
 }
 
 npm.cmd run version:check
@@ -102,8 +165,9 @@ if ($pending -and !$ApplyMigrations) {
 }
 $backup=Join-Path (Split-Path $source) "backup-$(Get-Date -Format yyyyMMddHHmmssfff).sql"
 if (Test-Path -LiteralPath $backup) { throw 'Backup path already exists' }
+$expect = Get-D1BackupExpectation
 Invoke-Worker d1 export DB --remote --output $backup
-Assert-D1Backup $backup
+Assert-D1Backup $backup $expect
 if ($pending -and $ApplyMigrations) {
     Invoke-Worker d1 migrations apply DB --remote
     if (Test-PendingMigrations) { throw 'Migrations still pending after apply' }
