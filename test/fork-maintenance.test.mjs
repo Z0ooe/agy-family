@@ -345,6 +345,9 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
         '--test' { $log.Add('guard') }
         '-' {
           if (!$env:AGYF_D1_EXPECT) { throw 'Missing AGYF_D1_EXPECT' }
+          if (($env:AGYF_D1_EXPECT | ConvertFrom-Json).minCounts.usage_buckets -ne 2) {
+            throw 'Expected Publish.ps1 cutoff query to retain 500-day-old usage_buckets row'
+          }
           $log.Add('restore')
           if ($case -eq 'corrupt') { $global:LASTEXITCODE = 1 }
         }
@@ -386,8 +389,13 @@ test('isolated publish rehearsal gates on the latest CI, restores before apply/d
               $log.Add('schema')
               '[{"success":true,"results":[{"type":"table","name":"members"},{"type":"table","name":"usage_buckets"},{"type":"table","name":"settings"},{"type":"table","name":"web_sessions"},{"type":"index","name":"idx_usage_buckets_hour"}]}]'
             } else {
+              $m = [regex]::Match($args[8], 'bucket_hour_ms >= (-?[0-9]+)')
+              if (!$m.Success) { throw 'Missing bucket_hour_ms cutoff in count query' }
+              $qCutoff = [long]$m.Groups[1].Value
+              $nowSim = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+              $liveBuckets = @(($nowSim - 3600000L), ($nowSim - 500L * 86400000L)) | Where-Object { $_ -ge $qCutoff }
               $log.Add('counts')
-              '[{"success":true,"results":[{"members":1,"usage_buckets":1,"settings":1}]}]'
+              ('[{"success":true,"results":[{"members":1,"usage_buckets":' + @($liveBuckets).Count + ',"settings":1}]}]')
             }
           } else { throw 'Unexpected Wrangler arguments' }
         }

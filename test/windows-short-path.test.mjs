@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
@@ -104,6 +104,37 @@ test('Windows Tier 2 reuses private launchers and replaces an Everyone-writable 
   icacls(afterModifyDir, '/grant:r', '*S-1-15-3-1:(OI)(CI)F');
   assertReplaced(afterModifyDir, 'writable AppContainer capability grant is unsafe');
   assert.deepEqual(readdirSync(isolatedTemp), [], 'ACL verification must not touch TEMP');
+
+  // Prove in a fresh child process whose os.tmpdir() points to a regular file (unusable TEMP/TMP)
+  // that Tier 2 still creates and reuses a private launcher directory without touching os.tmpdir().
+  const blockedTempFile = resolve(root, 'temp-is-a-file');
+  writeFileSync(blockedTempFile, 'blocked');
+  const subHome = toNamespacedPath(join(root, 'Child Home 我'));
+  const subFallback = join(root, 'child-fallback');
+  const childEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^(?:temp|tmp)$/i.test(k)),
+  );
+  childEnv.TEMP = blockedTempFile;
+  childEnv.TMP = blockedTempFile;
+  childEnv.AGY_WIN_LAUNCHER_FALLBACK_ROOT = subFallback;
+  childEnv.AGYF_SUB_HOME = subHome;
+  const childRes = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import assert from 'node:assert/strict';
+       import { tmpdir } from 'node:os';
+       import { resolveWindowsLauncherDir } from './packages/core/src/quota.mjs';
+       assert.equal(tmpdir(), process.env.TEMP);
+       const first = resolveWindowsLauncherDir({ home: process.env.AGYF_SUB_HOME, env: process.env });
+       assert.ok(first, 'must create Tier-2 launcher even when os.tmpdir() is unusable');
+       const second = resolveWindowsLauncherDir({ home: process.env.AGYF_SUB_HOME, env: process.env });
+       assert.equal(second, first, 'must reuse cached Tier-2 launcher when os.tmpdir() is unusable');`,
+    ],
+    { encoding: 'utf8', env: childEnv, timeout: 15_000 },
+  );
+  assert.equal(childRes.status, 0, childRes.stderr || childRes.stdout);
 });
 
 test('isPrivateWindowsDacl honors full Get-Acl SDDL, built-in Administrator LA alias, and rejects Deny or non-admin LA', () => {
