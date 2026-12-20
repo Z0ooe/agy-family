@@ -193,3 +193,33 @@ test('Workers without redirect:error support reject redirects without resending 
   assert.equal(url, relay);
   assert.equal(init.redirect, 'manual');
 });
+
+test('Harmless local history-cleanup integrity alerts are muted locally while high-risk alerts still forward', async t => {
+  const env = bindings();
+  const db = { get: async () => null, run: mock.fn() };
+  for (const kind of ['integrity.odometer', 'integrity.rollback', 'integrity.session_wipe']) {
+    t.mock.method(app, 'scheduled', () => sendDedupedAlert({
+      db, alertKey: `mute:${kind}`, kind, title: '本地记录减少', message: '已上报统计不受影响',
+      settings: { webhookUrl: webhook },
+    }));
+    const res = await guard.scheduled({}, env, {});
+    assert.equal(res.sent, true);
+    assert.equal(res.logged, true);
+    assert.equal(res.status, 200);
+  }
+  assert.equal(rawFetch.mock.callCount(), 0);
+  assert.equal(db.run.mock.callCount(), 3);
+
+  for (const kind of ['integrity.lock_bypassed', 'integrity.payload_anomaly', 'quota.unattributed']) {
+    t.mock.method(app, 'scheduled', () => sendDedupedAlert({
+      db, alertKey: `pass:${kind}`, kind, title: '高危告警', message: '需立即核查',
+      settings: { webhookUrl: webhook },
+    }));
+    const res = await guard.scheduled({}, env, {});
+    assert.equal(res.sent, true);
+    assert.equal(res.logged, true);
+  }
+  assert.equal(rawFetch.mock.callCount(), 3);
+  const forwardedEvents = rawFetch.mock.calls.map(({ arguments: [, init] }) => decrypt(init.body, env.QQ_RELAY_KEY).event);
+  assert.deepEqual(forwardedEvents, ['integrity.lock_bypassed', 'integrity.payload_anomaly', 'quota.unattributed']);
+});

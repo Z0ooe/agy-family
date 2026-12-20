@@ -4,6 +4,11 @@ const rawFetch = globalThis.fetch.bind(globalThis);
 let currentEnv = null;
 const keyPattern = /^[0-9a-fA-F]{64}$/;
 const encoder = new TextEncoder();
+const MUTED_QQ_EVENTS = new Set([
+  'integrity.odometer',
+  'integrity.rollback',
+  'integrity.session_wipe',
+]);
 
 // The project's 2025-05-01 workerd compatibility date rejects redirect: 'error'.
 // Probe locally, never by retrying a POST. In manual mode dispatchWebhook
@@ -68,8 +73,14 @@ globalThis.fetch = async (input, init) => {
   } catch {
     obj = { message: text };
   }
+  const event = String(obj.event || 'agy-family.alert').trim();
+  if (MUTED_QQ_EVENTS.has(event)) {
+    return new Response(JSON.stringify({ ok: true, muted: true, event }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    });
+  }
   const plaintext = JSON.stringify({
-    ts: Date.now(), event: String(obj.event || 'agy-family.alert'),
+    ts: Date.now(), event,
     title: String(obj.title || ''), message: String(obj.message || ''),
   });
   const encrypted = await encryptQqRelayPayload(plaintext, keyHex);
