@@ -11,7 +11,10 @@ const bob = { id: 'bob', role: 'member' };
 const settings = {
   overQuotaAction: 'auto-lock',
   autoLockRequireFullSync: false,
-  customPricing: { 'gemini-4-carbon': { input: 1, output: 5 } },
+  customPricing: {
+    'gemini-4-neon': { input: 1, output: 5 },
+    'gemini-4-carbon': { input: 1, output: 5 },
+  },
 };
 
 function allocate({
@@ -24,6 +27,7 @@ function allocate({
   quotaPct = 25,
   extraMembers = [],
   requireFullSync = false,
+  model = 'Gemini 4 Neon',
 }) {
   const members = [owner, bob, ...extraMembers];
   const quotasByPool = quotaPct === null ? resolveFamilyPoolQuotas(members) : null;
@@ -32,7 +36,7 @@ function allocate({
     member_id: member.id,
     device_id: member.id,
     bucket_hour_ms: now - hour,
-    model: 'Gemini 4 Carbon',
+    model,
     input_tokens: Math.round(usd * 1_000_000),
     steps: stepCount,
   });
@@ -118,6 +122,9 @@ test('F2: first-week Ultra coverage keeps the estimate but requires the exact sh
   assert.equal(lock.deferReason, 'provisional');
   assert.equal(allocate({ ...options, bobUsd: 17.49 }).lock.locked, false);
   assert.equal(allocate({ ...options, bobUsd: 17.5 }).lock.locked, true);
+  // Built-in 3x Carbon quota multiplier scales quota-weighted burn against the $17.50 floor.
+  assert.equal(allocate({ ...options, model: 'Gemini 4 Carbon', bobUsd: 5.83 }).lock.locked, false);
+  assert.equal(allocate({ ...options, model: 'Gemini 4 Carbon', bobUsd: 5.84 }).lock.locked, true);
   const heavy = allocate({ ...options, bobUsd: 35, steps: 40 });
   assert.equal(heavy.lock.locked, true);
   assert.equal(heavy.lock.provisional, true);
