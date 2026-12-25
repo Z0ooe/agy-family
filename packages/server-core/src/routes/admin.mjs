@@ -34,6 +34,7 @@ import { MAX_FAMILY_MEMBERS, QUOTA_REFRESH_KEY } from '../schema.mjs';
 import { handleQuotaRefresh, readQuotaRefresh } from './quota-refresh.mjs';
 import {
   buildAdminAuditDiagnostics,
+  buildAdminQuotaHistory,
   buildBoardPayload,
   buildEffectivePricingTable,
   checkOfflineMembersAndAlert,
@@ -50,6 +51,7 @@ import {
   normalizeSubscriptionQuotaPayload,
   normalizeUnlimitedQuotaPools,
   reconcileFamilySubscriptionQuota,
+  recordWeeklyPoolSnapshots,
   resolveFamilyPoolQuotas,
   resolveFamilyQuotas,
   roundQuotaDisplayPct,
@@ -330,7 +332,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         devices: devicesByMember.get(m.id) || [],
       };
     });
-    const [snapshots, alerts, integrityEvents, activeVersionBlockedRows] = await runBatchRead(db, [
+    const historyBucketsStartMs = now - 15 * 86_400_000;
+    const overviewBucketsStartMs = Number(overviewRaw.bucketsRange?.startMs) || now;
+    const overviewBatchStmts = [
       { sql: 'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 20', optional: true },
       { sql: 'SELECT alert_key, kind, summary, sent_at FROM alert_log ORDER BY sent_at DESC LIMIT 20', optional: true },
       {
@@ -341,7 +345,51 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE blocked_at IS NOT NULL AND success_at IS NULL',
         optional: true,
       },
-    ]);
+      {
+        sql: 'SELECT * FROM weekly_pool_snapshots ORDER BY cycle_reset_at DESC LIMIT 52',
+        optional: true,
+      },
+    ];
+    const needOlderHistoryBuckets = historyBucketsStartMs < overviewBucketsStartMs;
+    if (needOlderHistoryBuckets) {
+      overviewBatchStmts.push({
+        sql: 'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?',
+        params: [historyBucketsStartMs, overviewBucketsStartMs],
+        optional: true,
+      });
+    }
+    const [
+      snapshots,
+      alerts,
+      integrityEvents,
+      activeVersionBlockedRows,
+      weeklySnapshotRows,
+      olderHistoryBuckets,
+    ] = await runBatchRead(db, overviewBatchStmts);
+    const weeklySnapRes = await recordWeeklyPoolSnapshots(db, overviewBoard, {
+      now,
+      preloadedRows: weeklySnapshotRows,
+    });
+    const hasOlderLoaded = needOlderHistoryBuckets && Array.isArray(olderHistoryBuckets);
+    const historyBuckets = hasOlderLoaded && olderHistoryBuckets.length > 0
+      ? [...olderHistoryBuckets, ...(overviewRaw.buckets || [])]
+      : (overviewRaw.buckets || []);
+    const effectiveBucketsStartMs = hasOlderLoaded
+      ? Math.min(historyBucketsStartMs, overviewBucketsStartMs)
+      : overviewBucketsStartMs;
+    const quotaHistory = buildAdminQuotaHistory({
+      snapshotRows: weeklySnapRes.rows,
+      allMembers: membersRows,
+      activeMembers: activeMemberRows,
+      devices: deviceRows,
+      board: overviewBoard,
+      buckets: historyBuckets,
+      bucketsStartMs: effectiveBucketsStartMs,
+      poolChanges: overviewRaw.poolChanges || [],
+      dropSnapshots: overviewRaw.dropSnapshots || [],
+      settings,
+      now,
+    });
     const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now, activeMemberRows);
     const auditDiagnostics = await buildAdminAuditDiagnostics(db, {
       members,
@@ -362,6 +410,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       pricingTable: buildEffectivePricingTable(settings),
       masterSubscriptionQuota,
       quotaRefresh: await readQuotaRefresh(db, now),
+      quotaHistory,
       members,
       maxMembers: MAX_FAMILY_MEMBERS,
       snapshots,
@@ -1209,6 +1258,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
       if (todayBoard.summary.quotaMode === 'subscription') {
         await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools, changes: boardRaw.poolChanges });
+        await recordWeeklyPoolSnapshots(db, todayBoard, { now });
         const dayWin = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         const weekWin = getPeriodWindow('7d', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         await maybeAlertMemberQuotaThresholds({
@@ -1230,6 +1280,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     await runBatchedWrites(db, [{ sql: 'DELETE FROM subscription_quotas' }, { sql: 'DELETE FROM quota_pool_changes' }, { sql: 'DELETE FROM settings WHERE key = ?', params: [QUOTA_REFRESH_KEY] }]);
     try {
       await db.run('DELETE FROM quota_solo_baselines');
+    } catch {
+      // Ignore when table not yet created.
+    }
+    try {
+      await db.run('DELETE FROM weekly_pool_snapshots WHERE sealed_at IS NULL');
     } catch {
       // Ignore when table not yet created.
     }
