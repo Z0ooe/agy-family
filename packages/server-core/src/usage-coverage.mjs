@@ -318,7 +318,8 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
   }
 }
 
-export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
+export const deviceCoverageSql = `SELECT d.*, c.through_at, c.scan_at, c.uploaded_at, c.sync_trigger,
+  c.pre_invocation_at, c.policy_received_at, c.quota_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
 export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, displayCostOf = null, now, quotasMap = null, quotasByPool = null }) {
@@ -400,6 +401,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const usage = new Map();
     const cycleDevicesByMember = new Map();
     let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
+    let latestInHourUpdate = 0;
     for (const row of buckets) {
       if (!byMember.has(row.member_id) || row.bucket_hour_ms < cycleStartMs || row.bucket_hour_ms > bucketEndMs) continue;
       const b = usageAfterFloor(row, usageFloor);
@@ -426,6 +428,9 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       const rawDisp = typeof displayCostOf === 'function' ? Number(displayCostOf(b)) : u;
       const du = Number.isFinite(rawDisp) && rawDisp > 0 ? rawDisp : 0;
       if (!u && !du && !t && !s) continue;
+      if (b.bucket_hour_ms + HOUR > bucketEndMs) {
+        latestInHourUpdate = Math.max(latestInHourUpdate, Number(b.updated_at) || 0);
+      }
       const member = usage.get(b.member_id) || { usd: 0, displayUsd: 0, tokens: 0, steps: 0 };
       member.usd += u; member.displayUsd += du; member.tokens += t; member.steps += s;
       usage.set(b.member_id, member);
@@ -490,7 +495,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
       ...(reason === 'coverage' && uncoveredDevices.length ? { uncoveredDevices } : {}),
       usd: Math.round(usd * 10_000) / 10_000, displayUsd: Math.round(displayUsd * 10_000) / 10_000, tokens, steps,
-      status: reason ? 'pending' : 'ready', reason }, totals: { usd, displayUsd, tokens, steps }, usage };
+      status: reason ? 'pending' : 'ready', reason }, totals: { usd, displayUsd, tokens, steps, latestInHourUpdate }, usage };
   }
   return out;
 }

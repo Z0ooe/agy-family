@@ -255,8 +255,8 @@ function describeIntegrityEvent(ev) {
           tagEn: 'Chat removed',
           titleZh: '近期对话已移除',
           titleEn: 'Chat removed',
-          fallbackZh: '检测到 1 条近期对话从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
-          fallbackEn: 'One recent conversation was removed locally (typical sidebar cleanup). Server totals remain intact.',
+          fallbackZh: '近期对话已从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
+          fallbackEn: 'Recent conversations were removed locally. Previously reported totals are preserved.',
         }
       : {
           tagZh: '单会话删改',
@@ -454,8 +454,9 @@ async function loadMemberDetail(memberId, opts) {
           ? detailLock.deferredPools.includes(poolKey)
           : detailLock?.deferred),
       );
+      const manualHere = detailLock?.source === 'manual' && (!detailLock.manualPool || poolKey === detailLock.manualPool);
       const poolLockBadge = poolLockedHere
-        ? '<span class="ntag ntag-over" title="' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '管理员已手动锁定' : 'Manually locked') : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
+        ? '<span class="ntag ntag-over" title="' + esc(manualHere ? manualLockSummary(detailLock) : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(manualHere ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
         : poolDeferredHere
           ? '<span class="ntag ntag-warn" title="' + esc(poolPendingFull ? (lang === 'zh' ? '暂缓自动锁 · 待 ' + poolPendingFull + ' 同步' : 'Auto-lock held · awaiting ' + poolPendingFull) : (lang === 'zh' ? '暂缓自动锁' : 'Auto-lock held')) + '">' + esc(lang === 'zh' ? '暂缓锁' : 'Held') + '</span>'
           : '';
@@ -474,6 +475,7 @@ async function loadMemberDetail(memberId, opts) {
           '<span>' + esc(subLeft) + '</span>' + provTag +
           (resetTxt ? '<span class="detail-pool-reset">' + esc(resetTxt) + '</span>' : '') +
         '</div>' +
+        (poolObj.budget ? '<div class="pool-budget">' + esc(formatMemberBudget(poolObj.budget, poolObj.resetInMs)) + '</div>' : '') +
       '</div>';
     };
 
@@ -692,6 +694,7 @@ async function loadMemberDetail(memberId, opts) {
             '<div class="dev-sync-line mono">' + esc(dev.usageThroughAt
               ? (lang === 'zh' ? '用量已同步至 ' : 'Synced through ') + fmtBoardTime(dev.usageThroughAt)
               : (lang === 'zh' ? '用量同步进度未知' : 'Usage coverage unknown')) + '</div>' +
+            renderDeviceActivity(dev) +
           '</div>';
         }).join('') + '</div>'
       : d.versionReports?.length ? '' : '<div class="detail-empty-slot">' + esc(lang === 'zh' ? '暂无已上报设备' : 'No devices reported') + '</div>';
@@ -772,6 +775,8 @@ async function loadMemberDetail(memberId, opts) {
       '<div class="detail-grid' + (silent ? '' : ' agf-reveal') + '">' +
         '<div class="detail-col">' +
           '<div class="detail-col-head"><h4>' + (isSubMode ? (lang === 'zh' ? '本轮限额与历史用量' : 'Quota limits & history') : (lang === 'zh' ? '多窗口占比与费用' : 'Window shares & cost')) + '</h4>' + card1Meta + '</div>' +
+          (d.lock?.locked && d.lock.source === 'manual'
+            ? '<div class="manual-scope-note">' + esc(manualLockSummary(d.lock)) + '</div>' : '') +
           '<div class="detail-win-list">' +
             detailWinHtml +
           '</div>' +
@@ -1433,7 +1438,7 @@ function buildQuotaTipHtml(memberId) {
       ? (m.lock.lockedPools[0] === 'thirdParty' ? 'Claude' : 'Gemini')
       : '';
     const lockLine = m.lock.source === 'manual'
-      ? (lang === 'zh' ? '当前为管理员手动锁定' + (m.lock.reason ? '（' + m.lock.reason + '）' : '') : 'Manually locked by admin')
+      ? manualLockSummary(m.lock)
       : (lang === 'zh'
           ? '已触发自动锁定' + (scoped ? '（仅限 ' + scoped + ' 池）' : '') + (cd ? ' · 预计 ' + cd + ' 后恢复' : '')
           : 'Auto-locked' + (scoped ? ' (' + scoped + ' pool)' : '') + (cd ? ' · resets in ' + cd : ''));
@@ -1520,6 +1525,67 @@ function renderCoverageBanner(notes, windows) {
     (notes.length ? '<div>' + esc(notes.join(' / ')) + '</div>' : '');
 }
 
+function formatMemberBudget(budget, resetInMs) {
+  const remaining = budget.remainingPct + '%';
+  const daily = fmtUsd(budget.dailyWeightedUsd);
+  return lang === 'zh'
+    ? '个人剩余份额占全池 ' + remaining + ' · ' + (resetInMs < 86400000 ? '余下时段' : '日均') + '加权预算约 ' + daily
+    : remaining + ' of pool left in this share · ~' + daily + (resetInMs < 86400000 ? ' weighted until reset' : ' weighted per day');
+}
+
+function weeklyForecastView(pools, now) {
+  const zh = lang === 'zh';
+  const notes = {
+    'unknown-reset': zh ? '等待周池重置时间' : 'Waiting for the weekly reset time',
+    'stale-quota': zh ? '读数已过期' : 'Reading expired',
+    'unverified-quota': zh ? '等待读数核验' : 'Unverified reading',
+    'small-sample': zh ? '需满 6 小时，且已归因消耗至少 5%' : 'Needs 6 hours and at least 5% attributed usage',
+    'low-coverage': zh ? '已归因比例低于 80%' : 'Less than 80% attributed',
+    'no-matching-usage': zh ? '缺少对应上报' : 'No matching usage',
+    'low-report-rate': zh ? '用量与余额变化待核对' : 'Reported costs need verification',
+    'coverage': zh ? '等待设备补齐用量' : 'Awaiting device uploads',
+    'rebound': zh ? '余额回升，等待新样本' : 'Balance increased. Waiting for a new sample',
+    'newer-usage': zh ? '用量晚于余额读数，等待下次核验' : 'Usage is newer than the reading',
+  };
+  const brief = [], cards = [];
+  for (const [key, label] of [['gemini', 'Gemini'], ['thirdParty', 'Claude']]) {
+    const p = pools?.[key], f = p?.forecast;
+    if (!p?.available || !f) continue;
+    const pace = f.dailyPct == null ? (zh ? '样本待补充' : 'Waiting for data')
+      : p.remainingPct <= 0 ? (zh ? '已用尽' : 'Exhausted')
+      : f.exhaustionAt ? (zh ? '预计 ' + fmtResetCountdown(f.exhaustionAt - now) + ' 后用尽'
+        : 'Empty in ~' + fmtResetCountdown(f.exhaustionAt - now))
+      : (zh ? '重置前预计用掉 ' + f.projectedPct + '%' : '~' + f.projectedPct + '% by reset');
+    const warn = f.exhaustionAt ? ' is-early' : '';
+    brief.push('<span class="week-pace' + warn + '"><b>' + label + '</b> ' + esc(pace) + '</span>');
+    const timings = [];
+    if (f.startAt) timings.push((zh ? '起算 ' : 'Start ') + fmtBoardTime(f.startAt));
+    if (f.observedAt) timings.push((zh ? '读数 ' : 'Reading ') + fmtBoardTime(f.observedAt));
+    if (p.resetAt) timings.push((zh ? '重置 ' : 'Reset ') + fmtBoardTime(p.resetAt));
+    const measures = [
+      (zh ? '已同步成员 ' : 'Members synced ') + p.coveredMembers + '/' + p.memberCount,
+      f.coveragePct != null ? (zh ? '已归因 ' : 'Attributed ') + f.coveragePct + '%' : '',
+      f.dailyPct != null ? (zh ? '日均消耗 ' + f.dailyPct + '%' : f.dailyPct + '% per day') : '',
+    ];
+    if (f.aheadMs > 0) measures.push((zh ? '提前 ' : 'Early by ') + fmtResetCountdown(f.aheadMs));
+    const c = f.capacity;
+    const cost = c ? '<dl>' +
+      '<div><dt>' + (zh ? '每 1% 参考费用' : 'Ref. cost per 1%') + '</dt><dd>' + fmtUsd(c.referenceUsdPerPct) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池参考费用' : '100% at reference rates') + '</dt><dd>≈ ' + fmtUsd(c.referenceUsd) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池加权用量' : '100% weighted cost') + '</dt><dd>≈ ' + fmtUsd(c.weightedUsd) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池 Tokens' : '100% in tokens') + '</dt><dd>≈ ' + fmtTok(c.tokens) + '</dd></div></dl>'
+      : '<p class="forecast-wait">' + esc(notes[f.reason] || (zh ? '样本不足，暂不估算' : 'Insufficient data')) + '</p>';
+    cards.push('<article><strong>' + label + '</strong> · ' + esc(measures.filter(Boolean).join(' · ')) +
+      cost + '<div class="forecast-times">' + esc(timings.join(' · ')) + '</div></article>');
+  }
+  return {
+    summary: brief.length ? '<strong>' + (zh ? '周池预测' : 'Weekly outlook') + '</strong>' + brief.join('') : '',
+    body: '<div class="week-data">' + cards.join('') + '</div><p class="forecast-note">' +
+      esc(zh ? '按本轮平均速度推算。整池估值以已归因消耗和当前模型组合折算，加权值包含模型倍率。仅供规划，实际额度以官方读数为准。'
+        : 'Pace uses the current cycle average. Capacity uses attributed usage and the observed model mix. Weighted costs include model multipliers. Planning estimates only.') + '</p>',
+  };
+}
+
 function renderBoard(d, opts) {
   if (d.rules && Number.isFinite(Number(d.rules.timezoneOffsetMin))) {
     boardTzOffsetMin = Number(d.rules.timezoneOffsetMin);
@@ -1539,6 +1605,13 @@ function renderBoard(d, opts) {
   const cyc = d.cycleInfo || {};
   const isPoolMode = s.quotaMode === 'pool';
   const isSubMode = s.quotaMode === 'subscription';
+  const outlook = document.getElementById('weeklyForecast');
+  if (outlook) {
+    const view = isSubMode ? weeklyForecastView(s.subscriptionPools, d.generatedAt) : null;
+    outlook.hidden = !view?.summary;
+    document.getElementById('weeklyForecastSummary').innerHTML = view?.summary || '';
+    document.getElementById('weeklyForecastBody').innerHTML = view?.body || '';
+  }
   const maxSeats = d.rules.maxMembers || 6;
   const allPendingWindows = (s.quotaWindows || []).filter((w) => w.status === 'pending' && !w.unlimited);
   const unattributedWindows = allPendingWindows.filter(
@@ -1595,11 +1668,12 @@ function renderBoard(d, opts) {
         const scoped = Array.isArray(meLock.lockedPools) && meLock.lockedPools.length === 1 ? meLock.lockedPools[0] : '';
         bCls = 'callout show warn-box';
         if (meLock.source === 'manual') {
-          const reasonTxt = meLock.reason ? (lang === 'zh' ? '（' + meLock.reason + '）' : ' (' + meLock.reason + ')') : '';
+          const other = scoped === 'thirdParty' ? 'Gemini' : 'Claude';
+          const hint = scoped
+            ? (lang === 'zh' ? '。可明确选择 ' + other + ' 模型继续使用。' : '. Select a ' + other + ' model to continue.')
+            : (lang === 'zh' ? '。如需调整，请联系管理员。' : '. Contact the manager for changes.');
           bHtml = lockIco + '<span class="my-banner-text"><span class="callout-strong">' + esc(me.name) + '</span> ' +
-            esc(lang === 'zh'
-              ? '当前已被管理员手动锁定' + reasonTxt + resetNote + '。切换非家庭组个人 Google 账号可正常使用，或联系管理员解锁。'
-              : 'is manually locked by the family manager' + reasonTxt + resetNote + '. Switch to a personal Google account to continue or ask the manager to unlock.') + '</span>';
+            esc(manualLockSummary(meLock) + hint) + '</span>';
         } else if (scoped === 'gemini' || scoped === 'thirdParty') {
           const lockedFam = scoped === 'thirdParty' ? 'Claude' : 'Gemini';
           const altFam = scoped === 'thirdParty' ? 'Gemini' : 'Claude';

@@ -277,6 +277,15 @@ function formatPendingMembersShort(names, maxNames) {
     ? shown.join(sep) + ' 等 ' + arr.length + ' 人'
     : shown.join(sep) + ' +' + (arr.length - limit);
 }
+function manualLockSummary(lock) {
+  const zh = lang === 'zh';
+  const pool = lock.manualPool === 'thirdParty' ? 'Claude' : lock.manualPool === 'gemini' ? 'Gemini' : '';
+  const scope = pool || (zh ? '全部模型池' : 'All pools');
+  const expiry = lock.until ? (zh ? '至 ' : 'Until ') + fmtBoardTime(lock.until) : (zh ? '等待手动解除' : 'Until manually released');
+  const combined = lock.automaticLock?.locked && (lock.lockedPools?.length || 0) > 1;
+  return [(zh ? '手动暂停 ' : 'Manual pause · ') + scope, lock.reason, expiry,
+    combined ? (zh ? '另一池受自动策略限制' : 'Other pool restricted by policy') : ''].filter(Boolean).join(' · ');
+}
 function renderMemberLockTag(lockInfo, opts) {
   if (!lockInfo) return '';
   const lockSvg = '<span class="ntag-lock-ico" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>';
@@ -290,14 +299,14 @@ function renderMemberLockTag(lockInfo, opts) {
     const scopedPool = Array.isArray(lockInfo.lockedPools) && lockInfo.lockedPools.length === 1 ? lockInfo.lockedPools[0] : null;
     const isManual = lockInfo.source === 'manual';
     const label = isManual
-      ? t('lockedTag')
+      ? t('lockedTag') + (lockInfo.manualPool ? ' · ' + (lockInfo.manualPool === 'gemini' ? 'Gemini' : 'Claude') : '')
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? '已自动锁（仅限 Claude 池）' : 'Auto-locked (Claude only)')
         : scopedPool === 'gemini'
           ? (lang === 'zh' ? '已自动锁（仅限 Gemini 池）' : 'Auto-locked (Gemini only)')
           : t('autoLockedTag');
     let tip = isManual
-      ? (lang === 'zh' ? '管理员手动锁定' : 'Manually locked by manager')
+      ? manualLockSummary(lockInfo)
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? 'Claude 池超额自动锁定（Gemini 池仍可正常使用，重置后自动恢复）' : 'Claude auto-locked (Gemini pool remains usable until reset)')
         : scopedPool === 'gemini'
@@ -308,7 +317,7 @@ function renderMemberLockTag(lockInfo, opts) {
         ? '；基于当前大量已上报消耗触发，待 ' + (pendingFull || '其他成员') + ' 同步后若核实未超额将自动解除'
         : '; triggered by substantial reported usage, and auto-releases if ' + (pendingFull || 'unsynced peers') + ' sync and bring share under 100%';
     }
-    if (lockInfo.reason) tip += ' · ' + lockInfo.reason;
+    if (!isManual && lockInfo.reason) tip += ' · ' + lockInfo.reason;
     return '<span class="ntag ntag-over" title="' + esc(tip) + '">' + lockSvg + '<span>' + esc(label) + '</span></span>';
   }
   if (lockInfo.deferred) {
@@ -489,6 +498,32 @@ function fmtBoardTime(ms, offsetMin = boardTzOffsetMin) {
   if (!ms || !Number.isFinite(d.getTime())) return '';
   const iso = d.toISOString();
   return iso.slice(5, 10).replace('-', '/') + ' ' + iso.slice(11, 16);
+}
+function renderDeviceActivity(device) {
+  const zh = lang === 'zh';
+  const unknown = zh ? '未知' : 'Unknown';
+  const d = device.diagnostics || {};
+  const triggers = {
+    stop: zh ? 'Stop 钩子' : 'Stop hook', manual: zh ? '手动同步' : 'Manual sync',
+    slash: '/family', watch: 'sync --watch', join: zh ? '加入家庭组' : 'Join',
+    retry: zh ? '队列重试' : 'Queue retry',
+  };
+  const trigger = Object.hasOwn(triggers, d.trigger) ? triggers[d.trigger] : unknown;
+  const rows = [
+    [zh ? '用量截至' : 'Usage through', device.usageThroughAt],
+    [zh ? '最近采集' : 'Last scan', d.collectedAt],
+    [zh ? '成功上传' : 'Last upload', d.uploadedAt],
+    [zh ? '提交的已核验读数' : 'Verified quota reading', d.quotaAt],
+    [zh ? '请求前检查' : 'Pre-invocation check', d.preInvocationAt],
+    [zh ? '收到策略' : 'Policy received', d.policyReceivedAt],
+  ];
+  return '<details class="device-activity"><summary>' +
+    esc((zh ? '设备诊断 · 触发方式 ' : 'Device activity · Trigger ') + trigger) + '</summary>' +
+    '<dl>' + rows.map(([name, at]) => '<div><dt>' + esc(name) + '</dt><dd>' + esc(fmtBoardTime(at) || unknown) + '</dd></div>').join('') +
+    '</dl><p>' + esc(zh
+      ? '检查和策略时间由客户端在下次同步时报告。在线和同步间隔都不能证明拦截正在运行。'
+      : 'Checks and policy receipts are reported on the next sync. Presence and sync intervals do not confirm enforcement.') +
+    '</p></details>';
 }
 function fmtBoardClock(ms) {
   return new Date(Number(ms) + boardTzOffsetMin * 60_000).toISOString().slice(11, 19);
@@ -928,6 +963,7 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">复制家庭组管理员发来的 1 行命令在终端执行（需 Node.js ≥ 22.13），即可同时托管本机 <strong>Antigravity 桌面版 IDE + agy CLI</strong>，开启对话级自动同步并全局注册 <code>/family</code> 零 Token 指令：</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">在桌面 IDE 或 CLI 对话框随时输入 <code>/family</code>、<code>/family 7d</code>、<code>/family open</code>、<code>/family sync</code>、<code>/family audit</code>（0 Token 消耗）。</div></div>' +
+      '<div class="guide-card"><strong>检查自动同步</strong><p>Stop 在对话结束时排队，<code>sync --watch</code> 仅在进程运行时轮询。T3 与独立 ACP 插件只触发同步。新会话开始时，支持 PreInvocation 的原生客户端才检查策略。展开设备诊断查看最近记录，或运行 <code>agy-family doctor --offline</code>。</p></div>' +
       '<div class="guide-card"><strong>账号识别与隐私</strong>' +
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">客户端可能从本机凭据中读取身份信息，查询额度时可能调用官方 <code>agy</code>。绑定家庭邮箱后，会排除已识别的其他账号用量。<strong>对话、代码、文件路径和 Google 凭据不会上传到看板。</strong>用 <code>agy-family sync --dry-run</code> 可预览上报内容。</div></div>';
   } else {
@@ -948,6 +984,7 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run the 1-line command from your family manager (requires Node.js ≥ 22.13) to cover both <strong>Antigravity Desktop IDE and agy CLI</strong>, enable per-turn delta sync, and register <code>/family</code> everywhere:</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">Type <code>/family</code>, <code>/family 7d</code>, <code>/family open</code>, <code>/family sync</code>, or <code>/family audit</code> anytime in IDE or CLI with 0 tokens.</div></div>' +
+      '<div class="guide-card"><strong>Check automatic sync</strong><p>Stop queues uploads after turns. <code>sync --watch</code> polls while running. T3 and custom ACP plugins only trigger sync. Native clients supporting PreInvocation check policy before a new turn. See device activity or run <code>agy-family doctor --offline</code>.</p></div>' +
       '<div class="guide-card"><strong>Account checks and privacy</strong>' +
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">The client may read identity information from local credentials and run the official <code>agy</code> CLI to check quota. Binding a family email excludes usage identified as belonging to other accounts. <strong>Chats, code, file paths and Google credentials stay off the board.</strong> Preview a sync with <code>agy-family sync --dry-run</code>.</div></div>';
   }
@@ -1085,7 +1122,8 @@ function computeMemberDetailFp(d, memberId) {
     m.usedUsd || 0,
     m.integrityFlags7d || 0,
     m.updateDeviceCount || 0,
-    m.lock?.locked ? 1 : 0,
+    JSON.stringify(m.lock || null),
+    JSON.stringify([m.subscriptionUsage?.gemini?.budget, m.subscriptionUsage?.thirdParty?.budget]),
     m.quotaUsedPct || 0,
   ].join('|');
 }

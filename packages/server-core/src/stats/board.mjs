@@ -8,6 +8,7 @@ import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { ARCHIVED_DEVICE_ID, resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
+import { deviceDiagnostics } from '../device-activity.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
@@ -234,7 +235,7 @@ export async function buildBoardPayload(
   // Cloudflare Workers Free Tier's 50-subrequest limit even on complex sync requests.
   const boardReadStmts = [
     {
-      sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+      sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
     },
     {
       sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
@@ -678,6 +679,7 @@ export async function buildBoardPayload(
       lastSeenAt: Number(kd.last_seen_at) || null,
       firstSeenAt: Number(kd.first_seen_at) || null,
       usageThroughAt: Number(kd.through_at) || null,
+      diagnostics: deviceDiagnostics(kd),
     }));
 
     return {
@@ -1036,7 +1038,7 @@ export async function buildMemberDetailPayload(
   { period = 'today', from = '', to = '', envDefaults = {}, now = Date.now(), preloadedSettings = null } = {},
 ) {
   const member = await db.get(
-    'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE id = ? AND active = 1',
+    'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE id = ? AND active = 1',
     [memberId],
   );
   if (!member) return null;
@@ -1338,6 +1340,7 @@ export async function buildMemberDetailPayload(
         deviceId: tag,
         deviceTag: tag,
         usageThroughAt: Number(meta?.through_at) || null,
+        diagnostics: deviceDiagnostics(meta),
         platform: meta?.platform || '',
         clientKind: meta?.client_kind || '',
         clientVersion: meta?.client_version || '',

@@ -9,6 +9,7 @@ import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { acpDataDirs, readAcpProfiles } from '../../core/src/acp-profiles.mjs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -47,6 +48,7 @@ import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCre
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import {
   clearLastSyncError,
+  pendingScope,
   recordLastSyncError,
   wakePendingSync,
   withClientSyncLock,
@@ -56,6 +58,7 @@ import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from './d
 import {
   assertCurrentClient,
   cancelAllPendingSyncs,
+  claimLockNotice,
   clientConfigDir,
   expiredUsageNotice,
   findMembershipBySelector,
@@ -72,6 +75,8 @@ import {
   updateMembershipRecord,
   writeJsonAtomic,
   writeLockStateFromSyncResult,
+  noteHookCheck,
+  syncDiagnostics,
 } from './client-state.mjs';
 import {
   assessClientVersion,
@@ -522,6 +527,33 @@ function buildLockBlockedResponse(plainMessage) {
   };
 }
 
+function blockLockedTurn({ home, cfg, snapshot, payload, surface, now }) {
+  let lock = snapshot.lock;
+  if (lock.manualPool && lock.automaticLock) {
+    if (!isEffectiveLockActive(lock, now, snapshot)) lock = lock.automaticLock;
+    else if (!isEffectiveLockActive(lock.automaticLock, now, snapshot)) lock = { ...lock, lockedPools: [lock.manualPool], automaticLock: null };
+  }
+  const conversation = payload.conversationId || payload.transcriptPath || payload.artifactDirectoryPath;
+  if (conversation) {
+    // No stable delivery ID is provided. Steps, percentages and countdowns can
+    // all change between deliveries of the same queued prompt (#71).
+    const policy = rule => rule && [
+      rule.source, rule.manualPool, rule.lockedPools, rule.lockedAt, rule.reason, rule.until, Boolean(rule.provisional),
+    ];
+    const key = createHash('sha256').update(JSON.stringify([
+      pendingScope(cfg), cfg.memberId, snapshot.lastUnlockedCheckAt, surface, conversation, payload.lastUserInput,
+      classifyHookModelPool(payload.modelName), policy(lock), policy(lock.automaticLock),
+    ])).digest('hex');
+    if (!claimLockNotice(home, cfg, key, now)) {
+      // CLI -p and wrappers rely on errorMessage for a non-zero exit code.
+      return surface === 'desktop' || surface === 'ide'
+        ? { terminationBehavior: 'terminate' }
+        : buildLockBlockedResponse('🔒 agy-family 已拦截重复请求，输入 /family 查看详情。');
+    }
+  }
+  return buildLockBlockedResponse(formatLockBlockedMessage({ lock, statusSnapshot: snapshot, cfg, now }));
+}
+
 export function detectHookSurface(payload, home = homedir(), env = home === homedir() ? process.env : {}) {
   const paths = [payload?.transcriptPath, payload?.artifactDirectoryPath].filter(p => typeof p === 'string' && p);
   const hint = paths.join(' ').toLowerCase();
@@ -595,7 +627,7 @@ function isEffectiveLockActive(lock, now, lockSnap = null) {
   return true;
 }
 
-export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap = null) {
+function appliesToModel(lock, modelName, now, lockSnap) {
   if (!isEffectiveLockActive(lock, now, lockSnap)) return false;
   const scopedPools = Array.isArray(lock.lockedPools)
     ? lock.lockedPools.filter((p) => p === 'gemini' || p === 'thirdParty')
@@ -608,6 +640,14 @@ export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap
   return scopedPools.includes(modelPool);
 }
 
+export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap = null) {
+  if (lock?.manualPool && lock.automaticLock) {
+    return appliesToModel({ ...lock, lockedPools: [lock.manualPool] }, modelName, now, lockSnap) ||
+      appliesToModel(lock.automaticLock, modelName, now, lockSnap);
+  }
+  return appliesToModel(lock, modelName, now, lockSnap);
+}
+
 function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   const parts = [];
   const src = String(lock?.source || 'manual');
@@ -615,9 +655,11 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   const scopedPools = Array.isArray(lock?.lockedPools)
     ? lock.lockedPools.filter((p) => p === 'gemini' || p === 'thirdParty')
     : [];
-  const singleLockedPool = src === 'auto-quota' && scopedPools.length === 1 ? scopedPools[0] : '';
+  const singleLockedPool = scopedPools.length === 1 ? scopedPools[0] : '';
   if (src === 'manual') {
-    parts.push(`家庭组管理员已手动锁定当前成员${reason ? `（原因：${reason}）` : ''}。`);
+    const manualPool = lock.manualPool || singleLockedPool;
+    const scope = manualPool === 'thirdParty' ? ' Claude 池' : manualPool === 'gemini' ? ' Gemini 池' : '当前成员';
+    parts.push(`家庭组管理员已手动锁定${scope}${reason ? `（原因：${reason}）` : ''}。`);
   } else if (src === 'auto-quota') {
     const lockedPoolSnap =
       singleLockedPool && lock?.poolQuota?.poolKey === singleLockedPool
@@ -654,9 +696,18 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   } else {
     parts.push('当前成员已被家庭组管理员暂停使用。');
   }
-  const until = Number(lock?.until || statusSnapshot?.resetAt || 0);
+  const until = Number(lock?.until || (src !== 'manual' && statusSnapshot?.resetAt) || 0);
   if (until > now) {
-    parts.push(`预计 ${fmtResetCdShort(until - now)} 后自动恢复。`);
+    parts.push(src === 'manual' ? `约 ${fmtResetCdShort(until - now)} 后自动恢复原策略。` : `预计 ${fmtResetCdShort(until - now)} 后自动恢复。`);
+  } else if (src === 'manual') {
+    parts.push('暂停持续至管理员手动解除。');
+  }
+  if (src === 'manual' && lock.manualPool && isEffectiveLockActive(lock.automaticLock, now, statusSnapshot)) {
+    const autoPools = lock.automaticLock.lockedPools || [];
+    const scope = autoPools.length === 1 ? (autoPools[0] === 'thirdParty' ? 'Claude 池' : 'Gemini 池') : '全部模型池';
+    const autoUntil = Number(lock.automaticLock.until);
+    const expiry = autoUntil > now ? `，预计约 ${fmtResetCdShort(autoUntil - now)} 后解除` : '';
+    parts.push(`${scope}另受自动策略限制${expiry}。`);
   }
   if (src === 'auto-quota' && lock?.provisional) {
     const pending = Array.isArray(lock.pendingMembers)
@@ -825,6 +876,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
         syncedAt: now,
         serverSyncedAt: Number(res.data.checkedAt) || 0,
         lock: res.data.lock,
+        lastUnlockedCheckAt: res.data.lock.locked ? activeSnap?.lastUnlockedCheckAt : now,
         serverVersion: typeof res.data.serverVersion === 'string' ? res.data.serverVersion : '',
         minClientVersion: typeof res.data.minClientVersion === 'string' ? res.data.minClientVersion : '',
         quotaMode: res.data.quotaMode,
@@ -1108,7 +1160,7 @@ function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
   const lockSuffix = isEffectiveLockActive(m.lock, now)
     ? `\n\n🔒 客户端锁定生效中：${
         m.lock.source === 'manual'
-          ? '管理员已手动锁定'
+          ? '管理员已手动锁定' + (scopedPool === 'gemini' ? ' Gemini 池' : scopedPool === 'thirdParty' ? ' Claude 池' : '')
           : scopedPool === 'thirdParty'
             ? 'Claude 池已触发超额自动锁定（切回 Gemini 模型仍可继续使用）'
             : scopedPool === 'gemini'
@@ -1421,15 +1473,14 @@ export async function handlePreInvocation(
             now,
             allowNetwork: true,
           });
+          noteHookCheck(mDir, now);
           return { mCfg, mLastRes, mLockSnap };
         }),
       );
       for (const item of snaps) {
         if (!item) continue;
         if (doesLockApplyToModel(item.mLockSnap?.lock, payload.modelName, now, item.mLockSnap)) {
-          return buildLockBlockedResponse(
-            formatLockBlockedMessage({ lock: item.mLockSnap.lock, statusSnapshot: item.mLockSnap, cfg: item.mCfg, now }),
-          );
+          return blockLockedTurn({ home, cfg: item.mCfg, snapshot: item.mLockSnap, payload, surface, now });
         }
       }
       for (const item of snaps) {
@@ -1455,10 +1506,11 @@ export async function handlePreInvocation(
     const lastRes = readJsonSafe(lastResPath);
 
     const lockSnap = await resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn, now, allowNetwork: true });
+    noteHookCheck(stateDir, now);
     if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now, lockSnap)) {
       const personal = await isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, now });
       if (!personal) {
-        return buildLockBlockedResponse(formatLockBlockedMessage({ lock: lockSnap.lock, statusSnapshot: lockSnap, cfg, now }));
+        return blockLockedTurn({ home, cfg, snapshot: lockSnap, payload, surface, now });
       }
       return {};
     }
@@ -1992,6 +2044,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     refreshPersonalQuota: false,
     freshSystemCredential: true,
   });
+  payload.diagnostics = syncDiagnostics(stateDir, cfg, 'slash', payload.syncedAt);
   if (!scan.supported) {
     throw new Error('Local SQLite reader unavailable (requires Node.js >= 22.13).');
   }

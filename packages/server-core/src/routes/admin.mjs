@@ -59,6 +59,7 @@ import {
   sanitizeLockReason,
   syncServerPricingCache,
 } from '../stats.mjs';
+import { deviceDiagnostics } from '../device-activity.mjs';
 import { deviceCoverageSql, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { dispatchWebhook, sendDedupedAlert, validateWebhookUrl } from '../webhooks.mjs';
 
@@ -233,7 +234,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
     const membersRows = await db.all(
-      "SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
+      "SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
     );
     const activeMemberRows = (membersRows || []).filter((m) => m.active);
     const resolvedQuotas = resolveFamilyQuotas(activeMemberRows);
@@ -268,6 +269,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         lastSeenAt: d.last_seen_at || null,
         firstSeenAt: d.first_seen_at || null,
         usageThroughAt: d.through_at || null,
+        diagnostics: deviceDiagnostics(d),
       });
       devicesByMember.set(d.member_id, list);
     }
@@ -917,7 +919,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         }
       }
 
-      let nextLockMode = normalizeMemberLockMode(existing.lock_mode);
+      const expired = existing.lock_until > 0 && existing.lock_until <= now;
+      let nextLockMode = expired ? 'auto' : normalizeMemberLockMode(existing.lock_mode);
       if (body.lockMode !== undefined) {
         const rawLm = String(body.lockMode || '').trim().toLowerCase();
         if (!['auto', 'locked', 'unlocked'].includes(rawLm)) {
@@ -925,15 +928,49 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         }
         nextLockMode = rawLm;
       }
-      let nextLockReason = existing.lock_reason || null;
+      const wasLocked = existing.lock_mode === 'locked' && (!existing.lock_until || existing.lock_until > now);
+      if (body.lockPool !== undefined && ![null, 'all', 'gemini', 'thirdParty'].includes(body.lockPool)) {
+        return adminJsonRes({ error: 'Invalid lockPool (expected all, gemini, or thirdParty).' }, 400);
+      }
+      if (body.lockUntilReset !== undefined && typeof body.lockUntilReset !== 'boolean') {
+        return adminJsonRes({ error: 'lockUntilReset must be a boolean.' }, 400);
+      }
+      const requestedPool = body.lockPool === 'all' ? null : body.lockPool;
+      if (requestedPool && nextLockMode !== 'locked') {
+        return adminJsonRes({ error: 'A pool pause requires a manual lock.' }, 400);
+      }
+      if (body.expectedResetAt !== undefined && !body.lockUntilReset) {
+        return adminJsonRes({ error: 'expectedResetAt requires lockUntilReset.' }, 400);
+      }
+      const nextLockPool = nextLockMode !== 'locked' ? null :
+        requestedPool !== undefined ? requestedPool : wasLocked ? existing.lock_pool : null;
+      const changedLock = nextLockMode === 'locked' && (!wasLocked || nextLockPool !== existing.lock_pool);
+      if (changedLock && wasLocked && existing.lock_until && body.lockUntilReset === undefined &&
+          body.lockDurationHours === undefined && body.lockUntil === undefined) {
+        return adminJsonRes({ error: 'Choose an expiry when changing the scope of a timed pause.' }, 400);
+      }
+      let nextLockReason = expired ? null : existing.lock_reason || null;
       if (body.lockReason !== undefined) {
         const cleanedReason = sanitizeLockReason(body.lockReason);
         nextLockReason = cleanedReason || null;
       } else if (body.lockMode !== undefined && nextLockMode === 'auto') {
         nextLockReason = null;
       }
-      let nextLockUntil = existing.lock_until ? Number(existing.lock_until) : null;
-      if (body.lockDurationHours !== undefined) {
+      let nextLockUntil = !expired && !changedLock && existing.lock_until ? Number(existing.lock_until) : null;
+      if (body.lockUntilReset === true) {
+        if (!nextLockPool || body.lockUntil !== undefined || body.lockDurationHours !== undefined) {
+          return adminJsonRes({ error: 'Choose one pool and only one expiry option.' }, 400);
+        }
+        const quota = await loadMasterSubscriptionQuota(db, now);
+        const reset = quota?.[nextLockPool]?.weeklyResetAt;
+        if (!Number.isSafeInteger(reset) || reset <= now) {
+          return adminJsonRes({ error: '该池本轮重置时间未知或已过期，请刷新额度或选择手动解除。' }, 400);
+        }
+        if (body.expectedResetAt !== undefined && reset !== body.expectedResetAt) {
+          return adminJsonRes({ error: '该池重置时间已变化，请刷新后重新确认。' }, 409);
+        }
+        nextLockUntil = reset;
+      } else if (body.lockDurationHours !== undefined) {
         const hrs = Number(body.lockDurationHours);
         nextLockUntil = Number.isFinite(hrs) && hrs > 0 ? Math.round(now + Math.min(8760, hrs) * 3_600_000) : null;
       } else if (body.lockUntil !== undefined) {
@@ -946,12 +983,12 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           }
           nextLockUntil = Math.round(ts);
         }
-      } else if (body.lockMode !== undefined && nextLockMode === 'auto') {
+      } else if (body.lockUntilReset === false || (body.lockMode !== undefined && nextLockMode === 'auto')) {
         nextLockUntil = null;
       }
       let nextLockedAt = existing.locked_at ? Number(existing.locked_at) : null;
       if (nextLockMode === 'locked') {
-        if (normalizeMemberLockMode(existing.lock_mode) !== 'locked' || !nextLockedAt) {
+        if (changedLock || !nextLockedAt) {
           nextLockedAt = now;
         }
       } else {
@@ -998,7 +1035,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         });
       }
       stmts.push({
-        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, quota_pct_gemini = ?, quota_pct_3p = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
+        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, quota_pct_gemini = ?, quota_pct_3p = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_pool = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
         params: [
           nextName,
           nextRole,
@@ -1015,6 +1052,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           nextCycle,
           nextActive,
           nextLockMode,
+          nextLockPool,
           nextLockReason,
           nextLockUntil,
           nextLockedAt,
@@ -1080,6 +1118,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         accountStatus: nextAccountStatus,
         active: Boolean(nextActive),
         lockMode: nextLockMode,
+        lockPool: nextLockPool,
         lockReason: nextLockReason,
         lockUntil: nextLockUntil,
         lockedAt: nextLockedAt,
