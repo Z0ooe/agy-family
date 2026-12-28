@@ -25,6 +25,7 @@ import { loadSqliteSync } from '../../core/src/quiet-sqlite-warning.mjs';
 import { readClientMemberships, resolveMembershipStateDir } from './client-state.mjs';
 import { readHostsRegistry } from './host.mjs';
 import { inspectPendingSyncQueue, readLastSyncError } from './pending-sync.mjs';
+import { manageHostedPlugins } from './hosted-plugin.mjs';
 
 export function resolveActiveSyncError(home, stateDir) {
   const err = readLastSyncError({ home, stateDir });
@@ -142,14 +143,12 @@ export async function runFamilyDoctor({
   });
 
   // 4. Local account & memberships / master bindings
-  const acctHint = readLocalActiveEmailHint({ home });
-  let detectedHash = acctHint?.emailHash || '';
-  if (!detectedHash) {
-    try {
-      const det = await detectLocalActiveAccountHash({ home, clientKind: 'cli', now });
-      detectedHash = det?.emailHash || '';
-    } catch {}
-  }
+  const acctHint = readLocalActiveEmailHint({ home, now, readSystemCredential: false });
+  let detected = null;
+  try {
+    detected = await detectLocalActiveAccountHash({ home, clientKind: 'cli', now, persistCache: false });
+  } catch {}
+  const detectedHash = detected?.emailHash || acctHint?.emailHash || '';
 
   const { memberships } = readClientMemberships(home);
   const hostReg = readHostsRegistry({ home });
@@ -163,6 +162,20 @@ export async function runFamilyDoctor({
   if (memberships.length > 0 && hookEnabled === false) {
     warnings.push('已加入家庭组但本地 /family 自动同步钩子未启用（运行 agy-family hook on 恢复）。');
   }
+  for (const [kind, label] of [['t3code', 'T3 Code'], ['acp', '自定义 ACP']]) {
+    const status = manageHostedPlugins({ home, kind });
+    if (!status.profiles && !status.skipped) continue;
+    const missing = status.installed < status.profiles || status.skipped > 0;
+    checks.push({
+      id: kind, ok: !missing, ...status,
+      summary: `${label} 自动同步插件已安装 ${status.installed}/${status.profiles} 个实例`,
+    });
+    if (memberships.length && hookEnabled && missing) {
+      warnings.push(status.skipped
+        ? `部分 ${label} 配置不可访问、使用链接或已有自定义插件。请检查配置，或在后端运行 agy-family sync --watch。`
+        : `有 ${label} 实例未安装同步插件。请在后端运行 agy-family sync，然后重启已有的会话。`);
+    }
+  }
 
   // 5. Per-membership queue, last error, version lock, and optional live /health check
   const membershipReports = [];
@@ -174,13 +187,16 @@ export async function runFamilyDoctor({
     const lastRes = readJsonSafe(join(stateDir, 'last-result.json'));
     const lockSnap = readJsonSafe(join(stateDir, 'lock-state.json'));
     const expectedHash = normalizeSha256Hex(m.expectedEmailHash || '');
-    const accountStatus = !expectedHash
-      ? 'unbound'
-      : !detectedHash
-        ? 'unknown'
-        : detectedHash === expectedHash
-          ? 'matched'
-          : 'mismatch';
+    const compare = hash => {
+      if (!expectedHash) return 'unbound';
+      if (!hash) return 'unknown';
+      return hash === expectedHash ? 'matched' : 'mismatch';
+    };
+    // Show the same independent signals as the usage ledger, without exposing hashes.
+    const accountBySource = Object.fromEntries(['desktopApp', 'ide', 'cli'].map(source =>
+      [source, compare(detected?.strictBySource?.[source])]));
+    const states = new Set(Object.values(accountBySource));
+    const accountStatus = states.has('matched') && states.has('mismatch') ? 'mixed' : compare(detectedHash);
 
     let health = null;
     if (!offline && m.url) {
@@ -214,6 +230,14 @@ export async function runFamilyDoctor({
         `家庭组 "${m.boardTitle || m.url}" 最近一次后台同步失败：${activeErr.message}（可运行 agy-family sync 重试）`,
       );
     }
+    const skipped = Array.isArray(lastRes?.skippedHostedSources) ? lastRes.skippedHostedSources : [];
+    for (const [source, label] of [['t3code', 'T3 Code'], ['acp', 'ACP'], ['orca', 'Orca']]) {
+      if (!skipped.includes(source)) continue;
+      const reason = source === 'orca' && !m.trustVerifiedOrca && !m.trustHostedSources
+        ? '默认不计入 Orca。仅在该设备专用家庭账号时，可用 agy-family trust-hosted orca 允许匹配的登录。'
+        : `跳过了身份未核实的 ${label} 会话库。请核对登录账号，运行 agy-family sync --dry-run --no-probe 检查。`;
+      warnings.push(`家庭组 "${m.boardTitle || m.url}" 上次同步${reason}`);
+    }
     if (lastRes?.blockedByMinVersion) {
       warnings.push(
         `家庭组 "${m.boardTitle || m.url}" 要求更高客户端版本（最低 v${lastRes.minClientVersion || 'latest'}），请运行 agy-family update。`,
@@ -230,6 +254,7 @@ export async function runFamilyDoctor({
       url: m.url || '',
       memberName: m.memberName || '',
       accountStatus,
+      accountBySource,
       lastSyncedAt: Number(lastRes?.localSavedAt || lastRes?.syncedAt || 0) || null,
       locked: Boolean(lockSnap?.lock?.locked),
       blockedByMinVersion: Boolean(lastRes?.blockedByMinVersion),
@@ -263,6 +288,11 @@ export async function runFamilyDoctor({
   };
 }
 
+function formatSourceAccounts(sources = {}) {
+  const label = status => status === 'matched' ? '匹配' : status === 'mismatch' ? '非绑定号' : '待确认';
+  return `桌面端 ${label(sources.desktopApp)} · IDE ${label(sources.ide)} · CLI ${label(sources.cli)}`;
+}
+
 export function formatDoctorReport(report) {
   const icon = report.status === 'ok' ? '✓' : report.status === 'warn' ? '⚠' : '✗';
   const lines = [`${icon} agy-family doctor (v${report.version}) — 状态: ${report.status.toUpperCase()}`, ''];
@@ -273,19 +303,13 @@ export function formatDoctorReport(report) {
     if (c.id === 'memberships') {
       const acctTxt = c.activeAccount
         ? `${c.activeAccount.maskedEmail} (${c.activeAccount.source})`
-        : '未检测到本地登录账号';
-      lines.push(`  • 当前账号: ${acctTxt} · 已加入 ${c.joinedCount} 组 · 托管 ${c.hostedCount} 组`);
+        : '无邮箱提示';
+      lines.push(`  • 本机登录提示 ${acctTxt} · 已加入 ${c.joinedCount} 组 · 托管 ${c.hostedCount} 组`);
       for (const m of c.memberships || []) {
         const parts = [
           `[${m.index}] ${m.boardTitle || m.url}`,
           m.memberName ? `成员 ${m.memberName}` : '',
-          m.accountStatus === 'matched'
-            ? '✓ 账号匹配'
-            : m.accountStatus === 'mismatch'
-              ? '⏸ 非绑定号(免计)'
-              : m.accountStatus === 'unbound'
-                ? '未绑邮箱'
-                : '账号待确认',
+          m.accountStatus === 'unbound' ? '未绑邮箱' : formatSourceAccounts(m.accountBySource),
           m.boardHealth
             ? m.boardHealth.ok
               ? `看板在线 (v${m.boardHealth.serverVersion || '?'})`

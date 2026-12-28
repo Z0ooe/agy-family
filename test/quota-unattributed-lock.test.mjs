@@ -154,6 +154,41 @@ test('F2: Ultra retains the $5 minimum for small shares and the existing zero-sh
   assert.equal(lockFor({ gemini: zero }).locked, true);
 });
 
+test('F2: Ultra thirdParty (Claude) uses the pool-specific $0.18/1% ($2 min) floor instead of Gemini $0.70/1%', () => {
+  const base = {
+    available: true,
+    poolKey: 'thirdParty',
+    status: 'over',
+    provisional: true,
+    pendingReason: 'coverage',
+    planTier: 'Google AI Ultra',
+    memberSteps: 40,
+  };
+  const thirdShare = 100 / 3;
+  assert.equal(
+    lockFor({ thirdParty: { ...base, quotaPct: 33.3, rawQuotaPct: thirdShare, memberUsd: 5.99, rawMemberUsd: 5.99 } }).locked,
+    false,
+  );
+  assert.equal(
+    lockFor({ thirdParty: { ...base, quotaPct: 33.3, rawQuotaPct: thirdShare, memberUsd: 6.0, rawMemberUsd: 6.0 } }).locked,
+    true,
+  );
+  // Even without explicit poolKey on the object, thirdParty slot uses the thirdParty floor ($6.00 vs Gemini's $23.33).
+  const { poolKey: _omit, ...withoutPoolKey } = base;
+  assert.equal(
+    lockFor({ thirdParty: { ...withoutPoolKey, quotaPct: 33.3, rawQuotaPct: thirdShare, memberUsd: 6.0, rawMemberUsd: 6.0 } }).locked,
+    true,
+  );
+  assert.equal(
+    lockFor({ thirdParty: { ...base, quotaPct: 5, rawQuotaPct: 5, memberUsd: 1.99, rawMemberUsd: 1.99 } }).locked,
+    false,
+  );
+  assert.equal(
+    lockFor({ thirdParty: { ...base, quotaPct: 5, rawQuotaPct: 5, memberUsd: 2.0, rawMemberUsd: 2.0 } }).locked,
+    true,
+  );
+});
+
 test('legacy pools without planTier retain provisional thresholds and #29 deferral', () => {
   const gemini = { available: true, status: 'over', quotaPct: 25, provisional: true, memberUsd: 11, memberSteps: 20 };
   assert.equal(lockFor({ gemini }).locked, true);

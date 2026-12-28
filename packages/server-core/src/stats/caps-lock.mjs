@@ -417,20 +417,23 @@ export function evaluateMemberLockState({
       // Never force-lock an honest member while the pool has unattributed consumption (#29):
       // substantial-usage provisional locking only applies when waiting strictly on offline peer sync (`coverage`),
       // or when a 0%-share member directly reported usage on a disallowed pool.
-      const canProvisionalLock = (pool, poolZero) => {
+      const canProvisionalLock = (pool, poolZero, fallbackPoolKey = '') => {
         if (poolZero) return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: true });
         if (isPoolUnattributed(pool)) return false;
-        // Offline peers can inflate a first-week estimate. Require Ultra's cycle USD floor for the member's exact share.
+        // Offline peers can inflate a first-week estimate. Require Ultra's pool-specific cycle USD floor for the member's exact share.
         const exactShare = Number(pool?.rawQuotaPct ?? pool?.quotaPct);
         if (/\bultra\b/i.test(String(pool?.planTier || '')) && Number.isFinite(exactShare) && exactShare > 0) {
-          const ultraQuotaFloorUsd = Math.max(5.0, exactShare * 0.7);
+          const poolKey = pool?.poolKey || fallbackPoolKey;
+          const ultraQuotaFloorUsd = poolKey === 'thirdParty'
+            ? Math.max(2.0, exactShare * 0.18)
+            : Math.max(5.0, exactShare * 0.7);
           const exactUsd = Number(pool?.rawMemberUsd ?? pool?.memberUsd) || 0;
           if (exactUsd + 1e-9 < ultraQuotaFloorUsd) return false;
         }
         return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: false });
       };
-      const gLockable = gOver && (!gProvisional || canProvisionalLock(gPool, gZero));
-      const cLockable = cOver && (!cProvisional || canProvisionalLock(tpPool, cZero));
+      const gLockable = gOver && (!gProvisional || canProvisionalLock(gPool, gZero, 'gemini'));
+      const cLockable = cOver && (!cProvisional || canProvisionalLock(tpPool, cZero, 'thirdParty'));
       const gDeferred = gOver && !gLockable;
       const cDeferred = cOver && !cLockable;
       const deferredPools = [];
@@ -509,7 +512,9 @@ export function evaluateMemberLockState({
 
       if (gDeferred || cDeferred) {
         const deferPending = scopedPending(gDeferred ? gPool : null, cDeferred ? tpPool : null);
-        const unattributedDefer = Boolean((gDeferred && isPoolUnattributed(gPool)) || (cDeferred && isPoolUnattributed(tpPool)));
+        const suspectPools = [gDeferred && gPool, cDeferred && tpPool].filter(isPoolUnattributed);
+        const deferReason = !suspectPools.length ? 'provisional'
+          : suspectPools.every(p => p.pendingReason === 'low-report-rate') ? 'low-report-rate' : 'unattributed';
         const maxUnattributedPct = Math.max(
           gDeferred ? Number(gPool?.unattributedPct) || 0 : 0,
           cDeferred ? Number(tpPool?.unattributedPct) || 0 : 0,
@@ -523,7 +528,7 @@ export function evaluateMemberLockState({
           until: null,
           lockedAt: null,
           deferred: true,
-          deferReason: unattributedDefer ? 'unattributed' : 'provisional',
+          deferReason,
           deferredPools,
           ...(maxUnattributedPct > 0 ? { unattributedPct: maxUnattributedPct } : {}),
           pendingMembers: deferPending,
