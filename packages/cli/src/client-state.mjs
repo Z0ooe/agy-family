@@ -583,17 +583,26 @@ const LOCK_NOTICE_COOLDOWN_MS = 60_000;
 // lock snapshot, which can be replaced by a concurrent sync or status check.
 export function claimLockNotice(home, cfg, key, now) {
   let db;
+  let inTx = false;
   try {
     db = openLocalDb(home, 'lock-notices.db', resolveMembershipStateDir(home, cfg));
-    db.exec(`PRAGMA busy_timeout=150;
-      CREATE TABLE IF NOT EXISTS notices (key TEXT PRIMARY KEY, shown_at INTEGER NOT NULL)`);
+    db.exec('PRAGMA busy_timeout=2000;');
+    db.exec('BEGIN IMMEDIATE;');
+    inTx = true;
+    db.exec('CREATE TABLE IF NOT EXISTS notices (key TEXT PRIMARY KEY, shown_at INTEGER NOT NULL);');
     const first = db.prepare(`INSERT INTO notices VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET shown_at = excluded.shown_at
       WHERE abs(excluded.shown_at - shown_at) >= ?`).run(key, now, LOCK_NOTICE_COOLDOWN_MS);
-    if (!first.changes) return false;
-    db.prepare('DELETE FROM notices WHERE abs(? - shown_at) >= ?').run(now, LOCK_NOTICE_COOLDOWN_MS);
-    return true;
+    if (first.changes) {
+      db.prepare('DELETE FROM notices WHERE abs(? - shown_at) >= ?').run(now, LOCK_NOTICE_COOLDOWN_MS);
+    }
+    db.exec('COMMIT;');
+    inTx = false;
+    return Boolean(first.changes);
   } catch {
+    if (inTx) {
+      try { db?.exec('ROLLBACK;'); } catch {}
+    }
     // A broken/read-only cache may repeat a warning, never allow a blocked turn.
     return true;
   } finally {
