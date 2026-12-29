@@ -6,6 +6,7 @@ import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { randomId } from './crypto.mjs';
 import { runBatchedWrites } from './http-utils.mjs';
+import { PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL } from './schema.mjs';
 import {
   evaluateSoloRateSamples,
   SOLO_MAX_BASELINE_AGE_MS,
@@ -764,8 +765,8 @@ export async function maybeDetectUnattributedQuotaDrop({
           ],
         },
         {
-          sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?',
-          params: [now - 90 * DAY_MS],
+          sql: PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL,
+          params: [now - 90 * DAY_MS, now - 90 * DAY_MS],
         },
       ]);
     } catch {

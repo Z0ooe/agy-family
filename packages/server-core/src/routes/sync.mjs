@@ -1499,6 +1499,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const freshExpectedEmailHash = freshMember.expected_email_hash
       ? String(freshMember.expected_email_hash).trim().toLowerCase()
       : null;
+    const freshAccountStatus = !freshExpectedEmailHash
+      ? 'unbound'
+      : reportedEmailHash
+        ? reportedEmailHash === freshExpectedEmailHash
+          ? 'verified'
+          : 'mismatch'
+        : reportedAccountStatus === 'mismatch'
+          ? 'mismatch'
+          : 'unknown';
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,
@@ -1526,7 +1535,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         usageSince: freshUsageSince,
         expectedEmailHash: freshExpectedEmailHash,
         accountBound: Boolean(freshExpectedEmailHash),
-        accountStatus,
+        accountStatus: freshAccountStatus,
         quotaMode: todayBoard.summary.quotaMode,
         quotaPct: todayMember ? todayMember.quotaPct : null,
         isAutoQuota: todayMember ? todayMember.isAutoQuota : true,

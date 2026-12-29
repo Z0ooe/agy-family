@@ -989,6 +989,48 @@ test('P1-03 drop-snapshot consistency regression: dynamic widening extends quota
     await pruneStaleRecords(env.db, { now: dec18 + 35 * DAY_MS });
     const remainingSnaps = env.d1.raw.prepare('SELECT COUNT(*) AS n FROM quota_drop_snapshots').get().n;
     assert.equal(remainingSnaps, 1, 'Active weekly pool drop evidence must not be pruned prematurely');
+
+    // A transient D1 error during pruneStaleRecords must abort atomically without deleting active snapshots
+    const failingDb = {
+      ...env.db,
+      async batch() {
+        throw new Error('D1_ERROR: transient overloaded during prune');
+      },
+    };
+    await assert.rejects(() => pruneStaleRecords(failingDb, { now: dec18 + 40 * DAY_MS }), /transient overloaded/);
+    assert.equal(env.d1.raw.prepare('SELECT COUNT(*) AS n FROM quota_drop_snapshots').get().n, 1);
+
+    // 95 days later, writing an acute drop snapshot on the OTHER pool (thirdParty) MUST NOT prune Gemini's active snapshot!
+    const day95 = dec18 + 95 * DAY_MS;
+    env.setClock(day95);
+    await env.req(env.makeApp(), '/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.owner.token}` },
+      body: {
+        deviceId: 'dev_owner',
+        syncedAt: day95,
+        usageThroughAt: day95,
+        account: { emailHash: env.owner.hash },
+        buckets: [],
+        subscriptionQuota: {
+          emailHash: env.owner.hash,
+          planTier: 'Google AI Ultra',
+          observedAt: day95,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.3 },
+            '3p-weekly': { remainingFraction: 0.5, resetTime: new Date(day95 + 5 * DAY_MS).toISOString() },
+          },
+        },
+      },
+    });
+    const geminiSnapsAfter95d = env.d1.raw
+      .prepare("SELECT COUNT(*) AS n FROM quota_drop_snapshots WHERE pool = 'gemini'")
+      .get().n;
+    assert.equal(geminiSnapsAfter95d, 1, '90d cleanup triggered by another pool must never wipe active Gemini drop evidence');
+    const stDay95 = await env.req(env.makeApp(), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(stDay95.data.lock.locked, false, 'Bob must stay unlocked after 95d cross-pool drop snapshot write');
   } finally {
     env.d1.close();
   }

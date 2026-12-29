@@ -591,6 +591,31 @@ export async function ensureSchema(db) {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Atomically prune expired `quota_drop_snapshots` while NEVER deleting evidence that an
+// active (<100%) weekly subscription pool still depends on. Evaluating the cutoff inside
+// the DELETE statement guarantees transient D1 errors abort cleanly instead of falling
+// back to the raw TTL and wiping active drop evidence.
+export const PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL = `DELETE FROM quota_drop_snapshots
+WHERE detected_at < MIN(
+  ?,
+  COALESCE(
+    (SELECT MIN((CAST(ts AS INTEGER) / 3600000) * 3600000) FROM (
+      SELECT COALESCE(reset_at, observed_at) - 604800000 AS ts
+      FROM quota_pool_changes
+      WHERE pool IN ('gemini-weekly', '3p-weekly') AND remaining_pct < 100
+      UNION ALL
+      SELECT COALESCE(gemini_weekly_reset_at, gemini_weekly_observed_at, observed_at) - 604800000 AS ts
+      FROM subscription_quotas
+      WHERE gemini_weekly_pct IS NOT NULL AND gemini_weekly_pct < 100
+      UNION ALL
+      SELECT COALESCE(third_party_weekly_reset_at, third_party_weekly_observed_at, observed_at) - 604800000 AS ts
+      FROM subscription_quotas
+      WHERE third_party_weekly_pct IS NOT NULL AND third_party_weekly_pct < 100
+    ) WHERE ts IS NOT NULL AND ts > 0),
+    ?
+  )
+)`;
+
 export async function pruneStaleRecords(
   db,
   {
@@ -603,37 +628,13 @@ export async function pruneStaleRecords(
     weeklySnapshotsTtlMs = 180 * DAY_MS,
   } = {},
 ) {
-  let dropCutoff = now - quotaSnapshotsTtlMs;
-  try {
-    const activePoolRow = await db.get(
-      `SELECT MIN(ts) AS min_start FROM (
-         SELECT COALESCE(reset_at, observed_at) - 604800000 AS ts
-         FROM quota_pool_changes
-         WHERE pool IN ('gemini-weekly', '3p-weekly') AND remaining_pct < 100
-         UNION ALL
-         SELECT COALESCE(gemini_weekly_reset_at, gemini_weekly_observed_at, observed_at) - 604800000 AS ts
-         FROM subscription_quotas
-         WHERE gemini_weekly_pct IS NOT NULL AND gemini_weekly_pct < 100
-         UNION ALL
-         SELECT COALESCE(third_party_weekly_reset_at, third_party_weekly_observed_at, observed_at) - 604800000 AS ts
-         FROM subscription_quotas
-         WHERE third_party_weekly_pct IS NOT NULL AND third_party_weekly_pct < 100
-       ) WHERE ts IS NOT NULL AND ts > 0`,
-    );
-    const minStart = Number(activePoolRow?.min_start);
-    if (Number.isFinite(minStart) && minStart > 0) {
-      dropCutoff = Math.min(dropCutoff, Math.floor(minStart / 3_600_000) * 3_600_000);
-    }
-  } catch {
-    // Ignore on pre-migration fixtures lacking quota_pool_changes or subscription_quotas.
-  }
-
+  const dropTtlCutoff = now - quotaSnapshotsTtlMs;
   const stmts = [
     { sql: 'DELETE FROM web_tickets WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM web_sessions WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM auth_failures WHERE last_failure_at < ?', params: [now - authFailuresTtlMs] },
     { sql: 'DELETE FROM alert_log WHERE sent_at < ?', params: [now - alertLogTtlMs] },
-    { sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?', params: [dropCutoff] },
+    { sql: PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL, params: [dropTtlCutoff, dropTtlCutoff] },
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
