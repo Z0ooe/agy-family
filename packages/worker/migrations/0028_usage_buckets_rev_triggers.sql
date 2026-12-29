@@ -1,0 +1,6 @@
+-- Atomically increment `settings.usage_buckets_rev` in the database engine on every
+-- INSERT, UPDATE, or DELETE against `usage_buckets`, regardless of Worker version,
+-- isolate, Cron job, or direct SQL execution.
+CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_ins AFTER INSERT ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END;
+CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_upd AFTER UPDATE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END;
+CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_del AFTER DELETE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END;

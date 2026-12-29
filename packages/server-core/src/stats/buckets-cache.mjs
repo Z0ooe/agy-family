@@ -1,4 +1,4 @@
-// Atomic D1 revision-gated isolate row cache for raw `usage_buckets` rows.
+// Atomic D1 trigger-gated isolate row cache for raw `usage_buckets` rows.
 //
 // Design invariants:
 // 1. NEVER caches `settings`, `members`, `subscription_quotas`, `quota_pool_changes`,
@@ -7,15 +7,17 @@
 // 2. ONLY caches immutable/static base columns of `usage_buckets`, while boundary-hour
 //    `quota_checkpoints` are always queried live via partial index `idx_quota_checkpoints_hour`
 //    (0-10 rows) in the same atomic `batchRead` snapshot.
-// 3. `createD1Adapter` automatically appends `UPSERT settings(key='usage_buckets_rev')`
-//    inside the EXACT SAME atomic `d1.batch` transaction for every SQL mutation targeting
-//    `usage_buckets`, eliminating missed invalidations, swallowed failures, and stale windows.
+// 3. Database-level SQLite triggers (`trg_usage_buckets_rev_ins/upd/del`) atomically
+//    increment `settings.usage_buckets_rev` inside the exact same transaction for EVERY
+//    write to `usage_buckets` — including in-flight legacy Workers, Cron jobs, and direct
+//    SQL — and `SELECT_BUCKETS_REV_SQL` verifies all 3 triggers exist (`trg_cnt = 3`)
+//    before ever populating or serving from the isolate cache.
 // 4. For pure `INSERT INTO usage_buckets` batches (e.g. 60s delta syncs), `createD1Adapter`
-//    reads `prev_rev` atomically in the same batch and publishes a narrow `[minDirtyHour, maxDirtyHour]`
-//    delta hint so `buildBoardPayload` only reads 1-5 dirty rows instead of scanning the whole month.
+//    brackets the batch with `SELECT_BUCKETS_REV_SQL` before/after in one atomic `d1.batch`,
+//    keeping the warm cache untouched on 0-row no-ops and publishing a narrow
+//    `[minDirtyHour, maxDirtyHour]` delta hint on real writes.
 
-import { randomId } from '../crypto.mjs';
-import { USAGE_BUCKETS_REV_KEY } from '../schema.mjs';
+import { USAGE_BUCKETS_REV_KEY, USAGE_BUCKETS_REV_TRIGGER_NAMES } from '../schema.mjs';
 import { HOUR_MS } from './pricing-format.mjs';
 
 const WEEK_MS = 168 * HOUR_MS;
@@ -38,10 +40,9 @@ WHERE quota_checkpoints IS NOT NULL
     UNION SELECT cycle_reset_at - cycle_reset_at % 3600000 FROM weekly_pool_snapshots WHERE cycle_reset_at % 3600000 != 0
   )`;
 
-export const SELECT_BUCKETS_REV_SQL = `SELECT COALESCE((SELECT value FROM settings WHERE key = ?), '') AS rev`;
+const TRIGGER_NAMES_SQL = USAGE_BUCKETS_REV_TRIGGER_NAMES.map((n) => `'${n}'`).join(', ');
 
-export const UPSERT_BUCKETS_REV_SQL =
-  'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at';
+export const SELECT_BUCKETS_REV_SQL = `SELECT COALESCE((SELECT value FROM settings WHERE key = ?), '0') AS rev, (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (${TRIGGER_NAMES_SQL})) AS trg_cnt`;
 
 const USAGE_BUCKETS_MUTATION_RE =
   /(?:^|;)\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:["'`]?(?:main\.)?["'`]?)?usage_buckets\b/i;
@@ -60,15 +61,6 @@ function getState(db, create = false) {
     cacheStateByD1.set(key, state);
   }
   return state || null;
-}
-
-export function makeBucketsRev(now = Date.now()) {
-  const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now();
-  const suffix =
-    typeof globalThis.crypto?.randomUUID === 'function'
-      ? globalThis.crypto.randomUUID().slice(0, 12)
-      : randomId('', 6);
-  return `${ts}:${suffix}`;
 }
 
 export function isUsageBucketsMutationSql(sql) {
@@ -94,6 +86,12 @@ export function extractPureBucketInsertRange(statements = []) {
 
 export function getWarmBucketsEntry(db) {
   return getState(db, false)?.entry || null;
+}
+
+export function getWarmBucketsStart(db) {
+  const state = getState(db, false);
+  const start = state?.entry?.fetchStart ?? state?.pendingDelta?.baseEntry?.fetchStart ?? null;
+  return Number.isFinite(start) ? start : null;
 }
 
 export function clearBucketsCache(db) {
@@ -163,10 +161,15 @@ function attachCheckpoints(buckets, checkpointRows) {
   });
 }
 
+export function extractVerifiedRevRow(row) {
+  if (!row || Number(row.trg_cnt) !== USAGE_BUCKETS_REV_TRIGGER_NAMES.length) return null;
+  const val = row.rev;
+  return typeof val === 'string' && val.length > 0 ? val : null;
+}
+
 function extractLiveRev(revRows) {
   if (!Array.isArray(revRows) || revRows.length !== 1) return null;
-  const val = revRows[0]?.rev;
-  return typeof val === 'string' ? val : null;
+  return extractVerifiedRevRow(revRows[0]);
 }
 
 function computeOutwardWindow(queryStart, queryEnd) {

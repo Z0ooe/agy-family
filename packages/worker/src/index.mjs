@@ -13,12 +13,11 @@ import { ensureSchemaVersioned, USAGE_BUCKETS_REV_KEY } from '../../server-core/
 import {
   clearBucketsCache,
   extractPureBucketInsertRange,
+  extractVerifiedRevRow,
   getWarmBucketsEntry,
   isUsageBucketsMutationSql,
-  makeBucketsRev,
   SELECT_BUCKETS_REV_SQL,
   setPendingBucketsDelta,
-  UPSERT_BUCKETS_REV_SQL,
 } from '../../server-core/src/stats/buckets-cache.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
@@ -32,7 +31,8 @@ const migratedBindings = new WeakSet();
 
 function isBucketsReadCacheEnabled(env = {}) {
   const mode = String(env?.BUCKETS_CACHE_MODE || '').trim().toLowerCase();
-  return mode === 'on' || mode === 'true' || mode === '1' || mode === 'read-write';
+  if (!mode) return true;
+  return !['off', 'false', '0', 'write-only', 'disabled'].includes(mode);
 }
 
 export function createD1Adapter(d1, { readCache = true } = {}) {
@@ -55,19 +55,11 @@ export function createD1Adapter(d1, { readCache = true } = {}) {
       return row ?? null;
     },
     async run(sql, params = []) {
-      if (supportsAtomicBatch && isUsageBucketsMutationSql(sql)) {
-        const now = Date.now();
-        const nextRev = makeBucketsRev(now);
+      if (isUsageBucketsMutationSql(sql)) {
         try {
-          const results = await d1.batch([
-            bindStmt(sql, params),
-            bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
-          ]);
+          return await bindStmt(sql, params).run();
+        } finally {
           clearBucketsCache(adapter);
-          return results[0];
-        } catch (err) {
-          clearBucketsCache(adapter);
-          throw err;
         }
       }
       return bindStmt(sql, params).run();
@@ -80,37 +72,35 @@ export function createD1Adapter(d1, { readCache = true } = {}) {
         if (!mutatesBuckets) {
           return d1.batch(prepared);
         }
-        const now = Date.now();
-        const nextRev = makeBucketsRev(now);
         const baseEntry = enableReadCache ? getWarmBucketsEntry(adapter) : null;
         const pureRange = baseEntry ? extractPureBucketInsertRange(statements) : null;
         try {
           if (baseEntry && pureRange) {
             const results = await d1.batch([
+              bindStmt(SELECT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY]),
               ...prepared,
               bindStmt(SELECT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY]),
-              bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
             ]);
-            const prevRevRow = results[statements.length]?.results?.[0];
-            const observedPrevRev = typeof prevRevRow?.rev === 'string' ? prevRevRow.rev : null;
-            if (observedPrevRev !== null && observedPrevRev === baseEntry.rev) {
-              setPendingBucketsDelta(adapter, {
-                nextRev,
-                minDirtyHour: pureRange.minDirtyHour,
-                maxDirtyHour: pureRange.maxDirtyHour,
-                baseEntry,
-              });
+            const prevRev = extractVerifiedRevRow(results[0]?.results?.[0]);
+            const afterRev = extractVerifiedRevRow(results[statements.length + 1]?.results?.[0]);
+            if (prevRev !== null && afterRev !== null && prevRev === baseEntry.rev) {
+              if (afterRev !== prevRev) {
+                setPendingBucketsDelta(adapter, {
+                  nextRev: afterRev,
+                  minDirtyHour: pureRange.minDirtyHour,
+                  maxDirtyHour: pureRange.maxDirtyHour,
+                  baseEntry,
+                });
+              }
+              // When afterRev === prevRev (0 rows changed by guarded UPSERT), keep baseEntry warm.
             } else {
               clearBucketsCache(adapter);
             }
-            return results.slice(0, statements.length);
+            return results.slice(1, statements.length + 1);
           }
-          const results = await d1.batch([
-            ...prepared,
-            bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
-          ]);
+          const results = await d1.batch(prepared);
           clearBucketsCache(adapter);
-          return results.slice(0, statements.length);
+          return results;
         } catch (err) {
           clearBucketsCache(adapter);
           throw err;

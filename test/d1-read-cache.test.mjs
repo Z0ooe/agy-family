@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../packages/server-core/src/index.mjs';
-import { ensureSchemaVersioned, USAGE_BUCKETS_REV_KEY } from '../packages/server-core/src/schema.mjs';
+import {
+  ensureSchemaVersioned,
+  pruneStaleRecords,
+  USAGE_BUCKETS_REV_KEY,
+  USAGE_BUCKETS_REV_TRIGGER_NAMES,
+} from '../packages/server-core/src/schema.mjs';
 import { loadSettings } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { clearBucketsCache } from '../packages/server-core/src/stats/buckets-cache.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
@@ -31,7 +36,7 @@ function createInstrumentedD1({ failRevUpsertOnce = false } = {}) {
   function trackSql(sql, rows = []) {
     stats.totalStatements += 1;
     if (/FROM\s+usage_buckets\b/i.test(sql)) {
-      if (/quota_checkpoints\s+IS\s+NOT\s+NULL/i.test(sql)) {
+      if (/WHERE\s+quota_checkpoints\s+IS\s+NOT\s+NULL/i.test(sql)) {
         stats.checkpointQueries += 1;
       } else {
         if (Array.isArray(rows) && rows.length <= 5) stats.deltaBucketQueries += 1;
@@ -299,20 +304,26 @@ test('P1-01 regression: live auth/boardAccessMode/boardViewKey never bypassed & 
     assert.equal((await env.req(env.makeApp(iso1), '/api/board?period=today&key=secret-key-1')).status, 401);
     assert.equal((await env.req(env.makeApp(iso1), '/api/board?period=today&key=secret-key-2')).status, 200);
 
-    // Inject rev upsert failure on a usage_buckets write -> entire atomic transaction MUST roll back (not half-commit)!
+    // Trigger failure on settings write MUST roll back the entire usage_buckets INSERT atomically!
     const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
-    env.d1.injectFailRevUpsertOnce();
-    await assert.rejects(
-      () =>
-        env.db.run(
-          `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
-           VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 999999, 1000, 0, 0, 1, 1.0, ?)`,
-          [env.bob.id, curHour, now],
-        ),
-      /injected rev upsert failure/,
+    env.d1.raw.exec(
+      `CREATE TEMP TRIGGER fail_rev_once BEFORE INSERT ON settings WHEN NEW.key = '${USAGE_BUCKETS_REV_KEY}' BEGIN SELECT RAISE(ABORT, 'injected rev trigger failure'); END;`,
     );
+    try {
+      await assert.rejects(
+        () =>
+          env.db.run(
+            `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+             VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 999999, 1000, 0, 0, 1, 1.0, ?)`,
+            [env.bob.id, curHour, now],
+          ),
+        /injected rev trigger failure/,
+      );
+    } finally {
+      env.d1.raw.exec('DROP TRIGGER IF EXISTS temp.fail_rev_once;');
+    }
     const count = env.d1.raw.prepare('SELECT COUNT(*) AS n FROM usage_buckets').get().n;
-    assert.equal(count, 0, 'Atomic batch rollback must prevent usage_buckets from committing without rev bump');
+    assert.equal(count, 0, 'Atomic trigger rollback must prevent usage_buckets from committing without rev bump');
   } finally {
     env.d1.close();
   }
@@ -715,7 +726,104 @@ test('P1-05 regression: rev mismatch re-reads full atomic snapshot so concurrent
   }
 });
 
-test('P1-06 regression: Worker defaults to write-only (writes rev, bypasses read cache) so legacy in-flight writes never go stale, and BUCKETS_CACHE_MODE=on enables 0-row cache', async () => {
+test('P1-05 self-member lock tear regression: /api/member/status uses fresh snapshot member row after rev-mismatch retry (no unlock gap & 401 if deleted)', async () => {
+  const now = Date.UTC(2026, 11, 28, 4, 0, 0);
+  const env = await setupFamily(now);
+  try {
+    const curHour = now;
+    // 1. Both Owner and Bob spend equally (50% each, within share) while Bob has explicit dailyCapUsd = 1 -> auto-cap locked
+    await env.req(env.makeApp(), `/api/admin/members/${env.bob.id}`, {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: { dailyCapUsd: 1 },
+    });
+    for (const m of [env.owner, env.bob]) {
+      await env.req(env.makeApp(), '/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${m.token}` },
+        body: {
+          deviceId: 'dev_' + m.name,
+          syncedAt: now,
+          usageThroughAt: now,
+          account: { emailHash: m.hash },
+          buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 10_000_000, outputTokens: 2_000_000, steps: 10 }],
+        },
+      });
+    }
+
+    let pauseNextBoardRead = false;
+    let firstBatchEntered;
+    const firstBatchPaused = new Promise((resolve) => {
+      firstBatchEntered = resolve;
+    });
+    let releaseFirstBatch;
+    const firstBatchGate = new Promise((resolve) => {
+      releaseFirstBatch = resolve;
+    });
+    const baseIso1 = env.d1.createSecondaryIsolateBinding();
+    const iso1 = {
+      prepare(sql) {
+        return baseIso1.prepare(sql);
+      },
+      async batch(stmts) {
+        const res = await baseIso1.batch(stmts);
+        if (pauseNextBoardRead && stmts.some((s) => /FROM\s+members\s+WHERE\s+active\s*=\s*1/i.test(s.sql))) {
+          pauseNextBoardRead = false;
+          firstBatchEntered();
+          await firstBatchGate;
+        }
+        return res;
+      },
+    };
+    const iso2 = env.d1.createSecondaryIsolateBinding();
+
+    // Warm isolate 1 cache (Bob auto-cap locked)
+    const before = await env.req(env.makeApp(iso1), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(before.data.lock.locked, true);
+    assert.equal(before.data.lock.source, 'auto-cap');
+
+    // Isolate 2 writes a bucket so isolate 1 cache rev mismatches
+    await env.req(env.makeApp(iso2), '/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.owner.token}` },
+      body: {
+        deviceId: 'dev_owner',
+        syncedAt: now + 1000,
+        usageThroughAt: now + 1000,
+        account: { emailHash: env.owner.hash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, outputTokens: 10_000, steps: 1 }],
+      },
+    });
+
+    // Pause Bob's /api/member/status right after first batchRead (auth saw dailyCapUsd=1, lock_mode='auto')
+    pauseNextBoardRead = true;
+    const interleavedPromise = env.req(env.makeApp(iso1), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    await firstBatchPaused;
+
+    // In ONE PATCH, admin switches Bob to manual lock AND removes dailyCapUsd=0
+    const patchRes = await env.req(env.makeApp(iso2), `/api/admin/members/${env.bob.id}`, {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: { lockMode: 'locked', dailyCapUsd: 0 },
+    });
+    assert.equal(patchRes.status, 200);
+
+    // Resume: snapshot retry sees lock_mode='locked' and daily_cap_usd=0 together -> MUST stay locked (manual)!
+    releaseFirstBatch();
+    const interleaved = await interleavedPromise;
+    assert.equal(interleaved.status, 200);
+    assert.equal(interleaved.data.lock.locked, true, 'Interleaved manual-lock + cap-clear must stay locked');
+    assert.equal(interleaved.data.lock.source, 'manual');
+  } finally {
+    env.d1.close();
+  }
+});
+
+test('P1-06 regression: DB-level triggers invalidate warm cache on delayed legacy writes (e.g. +93s) with zero stale window, and cache self-disables if triggers are missing', async () => {
   const now = Date.UTC(2026, 11, 28, 4, 0, 0);
   const env = await setupFamily(now);
   const origNow = Date.now;
@@ -745,66 +853,143 @@ test('P1-06 regression: Worker defaults to write-only (writes rev, bypasses read
       return { status: res.status, data: await res.json() };
     };
 
-    // Phase 1 (default / write-only): new Worker writes usage_buckets_rev on sync, does NOT serve stale read cache
-    const p1Sync = await workerReq('/api/sync', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${env.owner.token}` },
-      body: {
-        deviceId: 'dev_owner',
-        syncedAt: clock,
-        usageThroughAt: clock,
-        account: { emailHash: env.owner.hash },
-        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, outputTokens: 10_000, steps: 1 }],
-      },
-    });
-    assert.equal(p1Sync.status, 200);
-    const revRow = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY);
-    assert.ok(revRow?.value, 'Phase 1 write-only Worker must still atomically write usage_buckets_rev');
-
-    // Read under Phase 1 (write-only) before legacy write
-    const preStatus = await workerReq('/api/member/status', {
+    // 1. New Worker warms cache (default mode enables read cache when all 3 triggers exist)
+    const warm1 = await workerReq('/api/member/status', {
       headers: { Authorization: `Bearer ${env.bob.token}` },
-      cacheMode: 'write-only',
     });
-    assert.equal(preStatus.data.lock.locked, false);
+    assert.equal(warm1.status, 200);
+    assert.equal(warm1.data.lock.locked, false);
+    env.d1.resetStats();
+    const warm2 = await workerReq('/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(warm2.data.lock.locked, false);
+    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Warm cache hit reads 0 base rows');
 
-    // Simulate legacy v0.7.30 in-flight write committing directly to usage_buckets WITHOUT touching usage_buckets_rev
+    // 2. Simulate an in-flight legacy v0.7.30 Worker committing over-cap usage directly to usage_buckets
+    //    at +93s WITHOUT touching settings.usage_buckets_rev -> DB trigger MUST bump rev atomically!
+    clock = now + 93_000;
+    const revBefore = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY)?.value || '0';
     env.d1.raw
       .prepare(
         `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
          VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 20000000, 5000000, 0, 0, 20, 50.0, ?)`,
       )
-      .run(env.bob.id, curHour, clock + 1000);
+      .run(env.bob.id, curHour, clock);
+    const revAfter = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY)?.value || '0';
+    assert.notEqual(revAfter, revBefore, 'DB trigger must bump usage_buckets_rev on raw/legacy INSERT');
 
-    // At +15s, +5m, +1h under Phase 1 (both default omitted and explicit write-only): MUST immediately see legacy write and lock Bob!
-    for (const deltaMs of [15_000, 5 * 60_000, 60 * 60_000]) {
+    // 3. At +94s, +5m, +1h: warm Worker MUST immediately detect rev bump and lock Bob!
+    for (const deltaMs of [94_000, 5 * 60_000, 60 * 60_000]) {
       clock = now + deltaMs;
-      const stDefault = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
-      const stWriteOnly = await workerReq('/api/member/status', {
-        headers: { Authorization: `Bearer ${env.bob.token}` },
-        cacheMode: 'write-only',
-      });
-      assert.equal(stDefault.data.lock.locked, true, `Default mode must lock Bob at +${deltaMs}ms`);
-      assert.equal(stWriteOnly.data.lock.locked, true, `write-only mode must lock Bob at +${deltaMs}ms`);
+      const st = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+      assert.equal(st.data.lock.locked, true, `DB trigger invalidation must lock Bob immediately at +${deltaMs}ms`);
     }
 
-    // Phase 2 (BUCKETS_CACHE_MODE='on'): cold read warms cache, subsequent read hits 0 base rows
+    // 4. Emergency kill switch BUCKETS_CACHE_MODE='off' bypasses read cache cleanly
     env.d1.resetStats();
-    const p2Cold = await workerReq('/api/member/status', {
+    const offRes = await workerReq('/api/member/status', {
       headers: { Authorization: `Bearer ${env.bob.token}` },
-      cacheMode: 'on',
+      cacheMode: 'off',
     });
-    assert.equal(p2Cold.data.lock.locked, true);
-    assert.ok(env.d1.stats.bucketRowsReturned >= 2);
+    assert.equal(offRes.data.lock.locked, true);
+    assert.ok(env.d1.stats.bucketRowsReturned >= 1, 'BUCKETS_CACHE_MODE=off must read directly from D1');
+
+    // 5. Fail-safe: if any trigger is missing (e.g. unmigrated DB), cache MUST self-disable and never serve stale data
+    env.d1.raw.exec(`DROP TRIGGER ${USAGE_BUCKETS_REV_TRIGGER_NAMES[0]};`);
     env.d1.resetStats();
-    const p2Warm = await workerReq('/api/member/status', {
-      headers: { Authorization: `Bearer ${env.bob.token}` },
-      cacheMode: 'on',
-    });
-    assert.equal(p2Warm.data.lock.locked, true);
-    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Phase 2 BUCKETS_CACHE_MODE=on must hit 0-row warm cache');
+    const fallback1 = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    assert.equal(fallback1.data.lock.locked, true);
+    env.d1.resetStats();
+    const fallback2 = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    assert.equal(fallback2.data.lock.locked, true);
+    assert.ok(env.d1.stats.bucketRowsReturned >= 1, 'Missing trigger must force live D1 reads instead of caching');
   } finally {
     Date.now = origNow;
+    env.d1.close();
+  }
+});
+
+test('P1-03 drop-snapshot consistency regression: dynamic widening extends quota_drop_snapshots beyond 15d and pruneStaleRecords preserves active weekly drop evidence', async () => {
+  const dec17 = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const dec18 = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const dec19 = Date.UTC(2026, 11, 19, 12, 0, 0);
+  const jan2Past15d = dec18 + 15 * DAY_MS + 1;
+  const env = await setupFamily(jan2Past15d);
+  try {
+    // Dec 18 unattributed 50% drop (now > 15d old at jan2Past15d) + Dec 19 Bob real usage (20% drop -> 30% remaining)
+    await env.db.run(
+      `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+       VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 20000000, 5000000, 0, 0, 20, 50.0, ?)`,
+      [env.bob.id, dec19, dec19 + 60_000],
+    );
+    await env.db.run(`UPDATE members SET last_account_status = 'verified'`);
+    await env.db.run(
+      `INSERT INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at)
+       VALUES (?, 'gemini', 'unattributed', 50, 40, 0, '[]', ?)`,
+      [`unattr:gemini:${dec17}:${dec18}`, dec18],
+    );
+    await env.db.run(
+      `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at)
+       VALUES ('gemini-weekly', 30, NULL, ?, 40, ?)`,
+      [dec19, dec18],
+    );
+    await env.db.run(
+      `INSERT INTO subscription_quotas (scope, member_id, plan_tier, gemini_weekly_pct, gemini_weekly_reset_at, gemini_weekly_observed_at, gemini_weekly_provider, gemini_weekly_verified, third_party_weekly_pct, third_party_weekly_observed_at, third_party_weekly_provider, third_party_weekly_verified, source, observed_at, updated_at)
+       VALUES ('master', ?, 'Google AI Ultra', 30, NULL, ?, 'agy-usage', 1, 100, ?, 'agy-usage', 1, 'agy-usage', ?, ?)`,
+      [env.owner.id, jan2Past15d, jan2Past15d, jan2Past15d, jan2Past15d],
+    );
+    for (const [m, dev] of [[env.owner, 'dev_owner'], [env.bob, 'dev_bob']]) {
+      await env.db.run(
+        `INSERT INTO member_devices (member_id, device_id, last_seen_at, first_seen_at) VALUES (?, ?, ?, ?)`,
+        [m.id, dev, jan2Past15d, dec17],
+      );
+      await env.db.run(
+        `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)`,
+        [m.id, dev, jan2Past15d],
+      );
+    }
+
+    // Cached status + subsequent warm board + detail MUST preserve the 50% unattributed drop -> Bob stays 40% / unlocked!
+    const st1 = await env.req(env.makeApp(), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(st1.status, 200);
+    assert.equal(st1.data.quotaUsedPct, 40, '50% unattributed drop >15d old must remain isolated');
+    assert.equal(st1.data.lock.locked, false, 'Bob must NOT be falsely locked after 15d+1ms');
+
+    env.d1.resetStats();
+    const boardWarm = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
+    const bobWarm = boardWarm.data.members.find((m) => m.id === env.bob.id);
+    assert.equal(bobWarm.quotaUsedPct, 40);
+    assert.equal(bobWarm.lock.locked, false);
+    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Warm widened board must hit 0-row cache AND retain >15d drop snapshots');
+
+    const detailWarm = await env.req(env.makeApp(), `/api/board/member/${env.bob.id}?period=today`, {
+      headers: env.adminHeaders,
+    });
+    assert.equal(detailWarm.status, 200);
+    assert.equal(detailWarm.data.lock.locked, false);
+
+    // Uncached mode matches identically
+    const uncachedApp = createApp({
+      db: createD1Adapter(env.d1.createSecondaryIsolateBinding(), { readCache: false }),
+      adminKey: 'admin-key-test',
+      runtime: 'cloudflare-workers',
+      autoMigrate: false,
+      nowFn: () => jan2Past15d,
+    });
+    const stUncached = await env.req(uncachedApp, '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(stUncached.data.quotaUsedPct, 40);
+    assert.equal(stUncached.data.lock.locked, false);
+
+    // pruneStaleRecords even 35 days later MUST preserve the drop snapshot while the weekly pool remains < 100%
+    await pruneStaleRecords(env.db, { now: dec18 + 35 * DAY_MS });
+    const remainingSnaps = env.d1.raw.prepare('SELECT COUNT(*) AS n FROM quota_drop_snapshots').get().n;
+    assert.equal(remainingSnaps, 1, 'Active weekly pool drop evidence must not be pruned prematurely');
+  } finally {
     env.d1.close();
   }
 });
@@ -1060,6 +1245,9 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
           syncIntervalSeconds: 60,
           boardAccessMode: 'cli-only',
           overQuotaAction: 'auto-lock',
+          defaultDailyCapUsd: 1,
+          defaultWeeklyCapUsd: 5,
+          defaultCycleCapUsd: 20,
           webhookUrl: 'https://hook.test/alert',
           webhookType: 'generic',
         },

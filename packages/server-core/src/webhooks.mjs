@@ -354,3 +354,72 @@ export async function sendDedupedAlert({
 
   return { deduped: false, logged: false, ...res };
 }
+
+export async function sendDedupedAlertsBatch(
+  db,
+  alerts = [],
+  { settings, now = Date.now(), fetchFn = globalThis.fetch } = {},
+) {
+  const unique = [];
+  const seenKeys = new Set();
+  for (const a of alerts || []) {
+    if (!a?.alertKey || seenKeys.has(a.alertKey)) continue;
+    seenKeys.add(a.alertKey);
+    unique.push(a);
+  }
+  if (!unique.length) return [];
+
+  const placeholders = unique.map(() => '?').join(', ');
+  const existingRows =
+    (await db.all(
+      `SELECT alert_key FROM alert_log WHERE alert_key IN (${placeholders})`,
+      unique.map((a) => a.alertKey),
+    )) || [];
+  const existingSet = new Set(existingRows.map((r) => r?.alert_key).filter(Boolean));
+  const pending = unique.filter((a) => !existingSet.has(a.alertKey));
+  if (!pending.length) return unique.map(() => ({ deduped: true, sent: false }));
+
+  const writeStmts = [];
+  const outcomes = new Map();
+  if (!settings?.webhookUrl) {
+    for (const a of pending) {
+      writeStmts.push({
+        sql: 'INSERT OR IGNORE INTO alert_log (alert_key, kind, summary, sent_at) VALUES (?, ?, ?, ?)',
+        params: [a.alertKey, a.kind, `${a.title} — ${a.message}`.slice(0, 400), now],
+      });
+      outcomes.set(a.alertKey, { deduped: false, sent: false, logged: true });
+    }
+  } else {
+    for (const a of pending) {
+      const res = await dispatchWebhook({
+        url: settings.webhookUrl,
+        webhookType: settings.webhookType || 'auto',
+        title: a.title,
+        message: a.message,
+        payload: { kind: a.kind, ...(a.payload || {}) },
+        fetchFn,
+      });
+      if (res.sent) {
+        writeStmts.push({
+          sql: 'INSERT OR IGNORE INTO alert_log (alert_key, kind, summary, sent_at) VALUES (?, ?, ?, ?)',
+          params: [a.alertKey, a.kind, `${a.title} — ${a.message}`.slice(0, 400), now],
+        });
+        outcomes.set(a.alertKey, { deduped: false, logged: true, ...res });
+      } else {
+        outcomes.set(a.alertKey, { deduped: false, logged: false, ...res });
+      }
+    }
+  }
+
+  if (writeStmts.length > 0) {
+    if (typeof db.batch === 'function') {
+      await db.batch(writeStmts);
+    } else {
+      for (const s of writeStmts) {
+        await db.run(s.sql, s.params);
+      }
+    }
+  }
+
+  return unique.map((a) => outcomes.get(a.alertKey) || { deduped: true, sent: false });
+}

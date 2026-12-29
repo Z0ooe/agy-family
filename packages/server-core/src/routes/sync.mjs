@@ -67,7 +67,7 @@ import {
 } from '../stats.mjs';
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { coverageWrite } from '../device-activity.mjs';
-import { sendDedupedAlert } from '../webhooks.mjs';
+import { sendDedupedAlert, sendDedupedAlertsBatch } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
 
 function significantUsage(deltas, pools = null) {
@@ -187,16 +187,20 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       preloadedSettings: settings,
       outRaw: statusRaw,
     });
-    const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
+    const freshMember = (statusRaw.membersRaw || []).find((m) => m.id === member.id) || null;
+    if (!freshMember) {
+      return jsonRes({ error: 'Invalid or revoked member token.' }, 401, {}, { allowCors: false });
+    }
+    const todayMember = (todayBoard.members || []).find((m) => m.id === freshMember.id) || null;
     const capSnap =
-      statusRaw.capsByMemberId?.get(member.id) ||
-      computeMemberCapsFromBuckets(statusRaw.buckets || [], member, settings, now);
+      statusRaw.capsByMemberId?.get(freshMember.id) ||
+      computeMemberCapsFromBuckets(statusRaw.buckets || [], freshMember, settings, now);
     const resetAt =
       todayMember?.subscriptionUsage?.[todayMember?.limitingQuotaPool || 'gemini']?.resetAt ||
       todayBoard.summary.quotaResetAt ||
       null;
     const lock = evaluateMemberLockState({
-      member,
+      member: freshMember,
       settings,
       quotaMode: todayBoard.summary.quotaMode,
       quotaStatus: todayMember ? todayMember.quotaStatus : 'ok',
@@ -215,18 +219,18 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         serverVersion: SERVER_VERSION,
         minClientVersion: resolveEffectiveMinClientVersion(settings.minClientVersion),
         overQuotaAction: normalizeOverQuotaAction(settings.overQuotaAction),
-        memberId: member.id,
-        name: member.name,
-        role: member.role === 'manager' ? 'manager' : 'member',
+        memberId: freshMember.id,
+        name: freshMember.name,
+        role: freshMember.role === 'manager' ? 'manager' : 'member',
         usageSince:
-          member.usage_since !== null &&
-          member.usage_since !== undefined &&
-          Number.isFinite(Number(member.usage_since)) &&
-          Number(member.usage_since) > 0
-            ? Math.floor(Number(member.usage_since))
+          freshMember.usage_since !== null &&
+          freshMember.usage_since !== undefined &&
+          Number.isFinite(Number(freshMember.usage_since)) &&
+          Number(freshMember.usage_since) > 0
+            ? Math.floor(Number(freshMember.usage_since))
             : null,
-        expectedEmailHash: member.expected_email_hash ? String(member.expected_email_hash).trim().toLowerCase() : null,
-        accountStatus: member.expected_email_hash ? member.last_account_status || 'unknown' : 'unbound',
+        expectedEmailHash: freshMember.expected_email_hash ? String(freshMember.expected_email_hash).trim().toLowerCase() : null,
+        accountStatus: freshMember.expected_email_hash ? freshMember.last_account_status || 'unknown' : 'unbound',
         quotaMode: todayBoard.summary.quotaMode,
         quotaPct: todayMember ? todayMember.quotaPct : null,
         poolUsedPct: todayMember ? todayMember.poolUsedPct : 0,
@@ -1207,88 +1211,68 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       cycleResetDay: settings.cycleResetDay,
     }).dateKey;
 
-    // Fire deduped integrity webhook alerts
+    // Fire deduped integrity webhook alerts in a single batched dedup/log pass
+    const integrityAlerts = [];
     if (payloadAnomalySummary) {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:payload:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.payload_anomaly',
         title: `[${settings.boardTitle}] 检测到异常用量数据上报`,
         message: payloadAnomalySummary,
-        settings,
         payload: { memberId: member.id, memberName: member.name, deviceId },
-        now,
-        fetchFn,
       });
     }
     if (versionDowngradeSummary) {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:downgrade:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.version_downgrade',
         title: `[${settings.boardTitle}] 检测到成员客户端版本回退`,
         message: versionDowngradeSummary,
-        settings,
         payload: { memberId: member.id, memberName: member.name, deviceId, clientVersion },
-        now,
-        fetchFn,
       });
     }
     if (rollbackAlertSummary) {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:rollback:${member.id}:${syncDayKey}`,
         kind: 'integrity.rollback',
         title: `[${settings.boardTitle}] 检测到历史用量记录异常减少（已自动保留原值）`,
         message: rollbackAlertSummary,
-        settings,
         payload: { memberName: member.name, rollbackCount: rollbackFindings.length },
-        now,
-        fetchFn,
       });
     }
     if (odometerShrinkSummary && !coveredCleanup) {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:odometer:${member.id}:${syncDayKey}`,
         kind: 'integrity.odometer',
         title: `[${settings.boardTitle}] 检测到成员本地对话记录减少`,
         message: odometerShrinkSummary,
-        settings,
         payload: { memberName: member.name },
-        now,
-        fetchFn,
       });
     }
     if (sessionWipeSummary && sessionWipeSeverity !== 'info') {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:session-wipe:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.session_wipe',
         title: `[${settings.boardTitle}] 检测到单个历史会话被删除或篡改`,
         message: sessionWipeSummary,
-        settings,
         payload: { memberId: member.id, memberName: member.name, deviceId },
-        now,
-        fetchFn,
       });
     }
     if (lockUsageSummary) {
-      await sendDedupedAlert({
-        db,
+      integrityAlerts.push({
         alertKey: `integrity:lock-bypass:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.lock_bypassed',
         title: `[${settings.boardTitle}] 锁定期间收到用量上报，待核实`,
         message: lockUsageSummary,
-        settings,
         payload: {
           memberId: member.id, memberName: member.name, deviceId, pool: lockUsage.pool || null,
           addedSteps: lockUsage.addedSteps, addedUsd: lockUsage.addedUsd,
           lockedAt: lockUsage.lockedAt, reportedAt: now, requestStartedAt: null,
         },
-        now,
-        fetchFn,
       });
+    }
+    if (integrityAlerts.length > 0) {
+      await sendDedupedAlertsBatch(db, integrityAlerts, { settings, now, fetchFn });
     }
 
     const todayRaw = {};
@@ -1355,16 +1339,20 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     ) {
       await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }
+    const freshMember = (todayRaw.membersRaw || []).find((m) => m.id === member.id) || null;
+    if (!freshMember) {
+      return jsonRes({ error: 'Invalid or revoked member token.' }, 401);
+    }
     const capSnap =
-      todayRaw.capsByMemberId?.get(member.id) ||
-      computeMemberCapsFromBuckets(todayRaw.buckets || [], member, settings, now);
-    const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
+      todayRaw.capsByMemberId?.get(freshMember.id) ||
+      computeMemberCapsFromBuckets(todayRaw.buckets || [], freshMember, settings, now);
+    const todayMember = (todayBoard.members || []).find((m) => m.id === freshMember.id) || null;
     const syncResetAt =
       todayMember?.subscriptionUsage?.[todayMember?.limitingQuotaPool || 'gemini']?.resetAt ||
       todayBoard.summary.quotaResetAt ||
       null;
     const effectiveMemberLock = evaluateMemberLockState({
-      member,
+      member: freshMember,
       settings,
       quotaMode: todayBoard.summary.quotaMode,
       quotaStatus: todayMember ? todayMember.quotaStatus : 'ok',
@@ -1377,7 +1365,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       now,
     });
 
-    // Fire deduped cap alerts across daily, weekly, and cycle scopes
+    // Fire deduped cap alerts across daily, weekly, and cycle scopes in a single batched pass
     const capAlerts = [
       {
         status: capSnap.dailyStatus,
@@ -1408,6 +1396,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       },
     ];
 
+    const capAlertBatch = [];
     for (const ca of capAlerts) {
       if (ca.status !== 'over' && ca.status !== 'warn') continue;
       const isOver = ca.status === 'over';
@@ -1415,17 +1404,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         isOver && effectiveMemberLock.locked && effectiveMemberLock.source === 'auto-cap'
           ? '（已自动在客户端锁定该成员）'
           : '';
-      await sendDedupedAlert({
-        db,
-        alertKey: `cap:${ca.scope}:${member.id}:${ca.keySuffix}:${ca.status}`,
+      capAlertBatch.push({
+        alertKey: `cap:${ca.scope}:${freshMember.id}:${ca.keySuffix}:${ca.status}`,
         kind: `cap.${ca.scope}.${ca.status}`,
         title: `[${settings.boardTitle}] ${ca.labelZh}${isOver ? '已超' : '预警'}`,
-        message: `${member.name} ${ca.labelZh}已消耗 $${ca.used.toFixed(2)} / $${ca.cap.toFixed(2)} (${ca.pct}%)${capLockNote}`,
-        settings,
-        payload: { memberName: member.name, scope: ca.scope, ...capSnap },
-        now,
-        fetchFn,
+        message: `${freshMember.name} ${ca.labelZh}已消耗 $${ca.used.toFixed(2)} / $${ca.cap.toFixed(2)} (${ca.pct}%)${capLockNote}`,
+        payload: { memberName: freshMember.name, scope: ca.scope, ...capSnap },
       });
+    }
+    if (capAlertBatch.length > 0) {
+      await sendDedupedAlertsBatch(db, capAlertBatch, { settings, now, fetchFn });
     }
 
     // Fire deduped percentage-quota alert when subscription / pool / custom quota triggers warn or over
@@ -1501,6 +1489,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         ? [...normalizedBuckets.map((b) => b.index), ...skippedBeforeUsageSinceIndexes].sort((a, b) => a - b)
         : normalizedBuckets.map((b) => b.index);
     const reportedIntegrityBlocked = isLegacyRollbackLoopClient ? 0 : integrityBlockedCount;
+    const freshUsageSince =
+      freshMember.usage_since !== null &&
+      freshMember.usage_since !== undefined &&
+      Number.isFinite(Number(freshMember.usage_since)) &&
+      Number(freshMember.usage_since) > 0
+        ? Math.floor(Number(freshMember.usage_since))
+        : null;
+    const freshExpectedEmailHash = freshMember.expected_email_hash
+      ? String(freshMember.expected_email_hash).trim().toLowerCase()
+      : null;
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,
@@ -1522,12 +1520,12 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       overQuotaAction: normalizeOverQuotaAction(settings.overQuotaAction),
       boardUrl: inferPublicOrigin(request, publicBaseUrl),
       member: {
-        id: member.id,
-        name: member.name,
-        role: member.role === 'manager' ? 'manager' : 'member',
-        usageSince: memberUsageSince,
-        expectedEmailHash,
-        accountBound: Boolean(expectedEmailHash),
+        id: freshMember.id,
+        name: freshMember.name,
+        role: freshMember.role === 'manager' ? 'manager' : 'member',
+        usageSince: freshUsageSince,
+        expectedEmailHash: freshExpectedEmailHash,
+        accountBound: Boolean(freshExpectedEmailHash),
         accountStatus,
         quotaMode: todayBoard.summary.quotaMode,
         quotaPct: todayMember ? todayMember.quotaPct : null,

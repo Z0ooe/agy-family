@@ -27,12 +27,23 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
 // 2026-12-28.1 = independent device activity timestamps (#68).
 // 2026-12-28.2 = optional manual lock scope (#67).
-export const SCHEMA_VERSION = '2026-12-28.2';
+// 2026-12-29.1 = database-level usage_buckets_rev invalidation triggers.
+export const SCHEMA_VERSION = '2026-12-29.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
 export const QUOTA_MULTIPLIERS_CALIBRATED_KEY = 'quota_multipliers_calibrated_v1';
 export const USAGE_BUCKETS_REV_KEY = 'usage_buckets_rev';
+export const USAGE_BUCKETS_REV_TRIGGER_NAMES = Object.freeze([
+  'trg_usage_buckets_rev_ins',
+  'trg_usage_buckets_rev_upd',
+  'trg_usage_buckets_rev_del',
+]);
+export const USAGE_BUCKETS_REV_TRIGGER_STATEMENTS = Object.freeze([
+  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_ins AFTER INSERT ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
+  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_upd AFTER UPDATE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
+  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_del AFTER DELETE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
+]);
 export const INTERNAL_SETTING_KEYS = new Set([
   SCHEMA_VERSION_SETTING_KEY,
   QUOTA_REFRESH_KEY,
@@ -490,6 +501,16 @@ export async function ensureSchema(db) {
   // Create this only after upgrading old databases that lacked the column.
   await db.run('CREATE INDEX IF NOT EXISTS idx_quota_checkpoints_hour ON usage_buckets(bucket_hour_ms) WHERE quota_checkpoints IS NOT NULL');
 
+  // Install atomic DB-level triggers that bump `settings.usage_buckets_rev` on any write
+  // to `usage_buckets` (including in-flight legacy Workers and direct SQL).
+  if (typeof db.batch === 'function') {
+    await db.batch(USAGE_BUCKETS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })));
+  } else {
+    for (const sql of USAGE_BUCKETS_REV_TRIGGER_STATEMENTS) {
+      await db.run(sql);
+    }
+  }
+
   // One-time backfill of pre-existing device rows & downgrade timestamps into member_devices
   // (guarded by DEVICES_BACKFILLED_KEY so future invite rotations that intentionally clear
   // member_devices are never resurrected on subsequent schema upgrades).
@@ -582,12 +603,37 @@ export async function pruneStaleRecords(
     weeklySnapshotsTtlMs = 180 * DAY_MS,
   } = {},
 ) {
+  let dropCutoff = now - quotaSnapshotsTtlMs;
+  try {
+    const activePoolRow = await db.get(
+      `SELECT MIN(ts) AS min_start FROM (
+         SELECT COALESCE(reset_at, observed_at) - 604800000 AS ts
+         FROM quota_pool_changes
+         WHERE pool IN ('gemini-weekly', '3p-weekly') AND remaining_pct < 100
+         UNION ALL
+         SELECT COALESCE(gemini_weekly_reset_at, gemini_weekly_observed_at, observed_at) - 604800000 AS ts
+         FROM subscription_quotas
+         WHERE gemini_weekly_pct IS NOT NULL AND gemini_weekly_pct < 100
+         UNION ALL
+         SELECT COALESCE(third_party_weekly_reset_at, third_party_weekly_observed_at, observed_at) - 604800000 AS ts
+         FROM subscription_quotas
+         WHERE third_party_weekly_pct IS NOT NULL AND third_party_weekly_pct < 100
+       ) WHERE ts IS NOT NULL AND ts > 0`,
+    );
+    const minStart = Number(activePoolRow?.min_start);
+    if (Number.isFinite(minStart) && minStart > 0) {
+      dropCutoff = Math.min(dropCutoff, Math.floor(minStart / 3_600_000) * 3_600_000);
+    }
+  } catch {
+    // Ignore on pre-migration fixtures lacking quota_pool_changes or subscription_quotas.
+  }
+
   const stmts = [
     { sql: 'DELETE FROM web_tickets WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM web_sessions WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM auth_failures WHERE last_failure_at < ?', params: [now - authFailuresTtlMs] },
     { sql: 'DELETE FROM alert_log WHERE sent_at < ?', params: [now - alertLogTtlMs] },
-    { sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
+    { sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?', params: [dropCutoff] },
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },

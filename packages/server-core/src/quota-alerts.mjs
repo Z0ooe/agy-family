@@ -26,7 +26,7 @@ import {
   resolveMinUnattributedCycleUsd,
   roundUsd,
 } from './stats.mjs';
-import { sendDedupedAlert } from './webhooks.mjs';
+import { sendDedupedAlert, sendDedupedAlertsBatch } from './webhooks.mjs';
 
 export function fmtShortCountdownZh(resetAt, now) {
   if (!resetAt || resetAt <= now) return '';
@@ -168,63 +168,51 @@ export async function maybeAlertLowMasterQuota({ db, masterQuota, settings, now,
   const tp5h = usable('3p-5h', masterQuota.thirdParty?.fiveHourPct);
   const tpWk = usable('3p-weekly', masterQuota.thirdParty?.weeklyPct);
 
+  const batch = [];
   if (gWk !== null && gWk <= 15) {
     const winKey = masterQuota.gemini.weeklyResetAt || Math.floor(now / (24 * 3_600_000));
-    await sendDedupedAlert({
-      db,
+    batch.push({
       alertKey: `master:quota:gemini-weekly:${winKey}`,
       kind: 'master.quota.low',
       title: `[${settings.boardTitle}] 主号 Gemini 周订阅额度偏低`,
       message: `主号${tierTag} Gemini 周额度仅剩 ${gWk}%（5h 剩余 ${g5h ?? '—'}%）。请注意合理安排高频 Agent 任务。`,
-      settings,
       payload: { scope: 'master', pool: 'gemini-weekly', remainingPct: gWk },
-      now,
-      fetchFn,
     });
   }
   if (tpWk !== null && tpWk <= 15) {
     const winKey = masterQuota.thirdParty.weeklyResetAt || Math.floor(now / (24 * 3_600_000));
-    await sendDedupedAlert({
-      db,
+    batch.push({
       alertKey: `master:quota:3p-weekly:${winKey}`,
       kind: 'master.quota.low',
       title: `[${settings.boardTitle}] 主号 Claude 周订阅额度偏低`,
       message: `主号${tierTag} Claude 周额度仅剩 ${tpWk}%（5h 剩余 ${tp5h ?? '—'}%）。`,
-      settings,
       payload: { scope: 'master', pool: '3p-weekly', remainingPct: tpWk },
-      now,
-      fetchFn,
     });
   }
   if (g5h !== null && g5h <= 0.5 && (gWk === null || gWk > 0.5)) {
     const winKey = masterQuota.gemini.fiveHourResetAt || Math.floor(now / (5 * 3_600_000));
     const cd = fmtShortCountdownZh(masterQuota.gemini.fiveHourResetAt, now);
-    await sendDedupedAlert({
-      db,
+    batch.push({
       alertKey: `master:quota:gemini-5h:${winKey}`,
       kind: 'master.quota.limited',
       title: `[${settings.boardTitle}] 主号 Gemini 5h 额度已触发限速`,
       message: `主号${tierTag} Gemini 5h 额度已耗尽（${g5h}%），周额度剩余 ${gWk ?? '—'}%${cd ? `，${cd}` : ''}。`,
-      settings,
       payload: { scope: 'master', pool: 'gemini-5h', remainingPct: g5h, weeklyRemainingPct: gWk },
-      now,
-      fetchFn,
     });
   }
   if (tp5h !== null && tp5h <= 0.5 && (tpWk === null || tpWk > 0.5)) {
     const winKey = masterQuota.thirdParty.fiveHourResetAt || Math.floor(now / (5 * 3_600_000));
     const cd = fmtShortCountdownZh(masterQuota.thirdParty.fiveHourResetAt, now);
-    await sendDedupedAlert({
-      db,
+    batch.push({
       alertKey: `master:quota:3p-5h:${winKey}`,
       kind: 'master.quota.limited',
       title: `[${settings.boardTitle}] 主号 Claude 5h 额度已触发限速`,
       message: `主号${tierTag} Claude 5h 额度已耗尽（${tp5h}%），周额度剩余 ${tpWk ?? '—'}%${cd ? `，${cd}` : ''}。`,
-      settings,
       payload: { scope: 'master', pool: '3p-5h', remainingPct: tp5h, weeklyRemainingPct: tpWk },
-      now,
-      fetchFn,
     });
+  }
+  if (batch.length > 0) {
+    await sendDedupedAlertsBatch(db, batch, { settings, now, fetchFn });
   }
 }
 
@@ -1144,6 +1132,7 @@ export async function maybeAlertMemberQuotaThresholds({
     alerts.push(tm);
   }
 
+  const batch = [];
   for (const tm of alerts) {
     const pool = tm.alertPool ? tm.subscriptionUsage[tm.alertPool] : null;
     const isOver = tm.quotaStatus === 'over';
@@ -1202,18 +1191,17 @@ export async function maybeAlertMemberQuotaThresholds({
           ? `（已自动在客户端暂停该成员的 Gemini 模型，切回 Claude 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
           : `（已自动在客户端锁定该成员，额度重置后自动恢复${provRecheckNote}）`
       : '';
-    await sendDedupedAlert({
-      db,
+    batch.push({
       alertKey,
       kind: isSubQuotaMode
         ? `quota.subscription.${deferred ? 'provisional' : tm.quotaStatus}`
         : `quota.today.${tm.quotaStatus}`,
       title: `[${settings.boardTitle}] 家庭成员配额比例${deferred ? '暂估超额' : isOver ? '超出' : '预警'}`,
       message: `${tm.name} ${alertPrefix}${modeLabel}${autoLockedSuffix}`,
-      settings,
       payload: { memberName: tm.name, quotaMode: todayBoard.summary.quotaMode, ...tm },
-      now,
-      fetchFn,
     });
+  }
+  if (batch.length > 0) {
+    await sendDedupedAlertsBatch(db, batch, { settings, now, fetchFn });
   }
 }

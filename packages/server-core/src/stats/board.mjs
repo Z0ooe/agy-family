@@ -1,7 +1,7 @@
 // Family board aggregation, member drill-down payloads, offline member alerts, and CSV export.
 
 import { quotaCheckpointColumn, usageAfterFloor, weeklyStartAt, weeklyUsageFloor } from '../quota-boundary.mjs';
-import { planBucketsRead, resolveBucketsRead } from './buckets-cache.mjs';
+import { getWarmBucketsStart, planBucketsRead, resolveBucketsRead } from './buckets-cache.mjs';
 import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
@@ -233,10 +233,12 @@ export async function buildBoardPayload(
   const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);
 
   // Batch all independent read queries into a single atomic D1 snapshot. If cache revision
-  // mismatches or an active reset-less weekly pool requires an earlier bucket start than the
-  // initial window, re-execute the ENTIRE snapshot batch together so members, quotas, pool
-  // changes, buckets, and checkpoints always come from the exact same database snapshot.
+  // mismatches or an active reset-less weekly pool requires an earlier bucket/snapshot start
+  // than the initial window, re-execute the ENTIRE snapshot batch together so members, quotas,
+  // pool changes, drop snapshots, buckets, and checkpoints always come from the exact same snapshot.
+  const warmBucketsStart = getWarmBucketsStart(db);
   let queryStart = baseQueryStart;
+  let dropSnapshotsSince = Math.min(now - 15 * DAY_MS, queryStart, warmBucketsStart ?? queryStart);
   let forceMiss = false;
   let membersRaw = [];
   let buckets = [];
@@ -250,11 +252,11 @@ export async function buildBoardPayload(
   let masterSubscriptionQuota = null;
   let memberQuotasById = null;
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     const bucketsPlan = planBucketsRead(db, { queryStart, queryEnd, forceMiss });
     const boardReadStmts = [
       {
-        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at, usage_since FROM members WHERE active = 1 ORDER BY created_at ASC',
       },
       ...(bucketsPlan.enabled
         ? bucketsPlan.bucketsStmt
@@ -276,7 +278,7 @@ export async function buildBoardPayload(
       { sql: 'SELECT * FROM quota_pool_changes', optional: true },
       {
         sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-        params: [now - 15 * DAY_MS],
+        params: [dropSnapshotsSince],
         optional: true,
       },
       {
@@ -322,6 +324,7 @@ export async function buildBoardPayload(
       ? earliestQuotaWindowStart({ quota: masterSubscriptionQuota, changes: rawSubPoolChanges, now })
       : null;
     const effectiveQueryStart = quotaStart != null ? Math.min(queryStart, quotaStart) : queryStart;
+    const needWiderDropSnapshots = effectiveQueryStart < dropSnapshotsSince;
 
     if (bucketsPlan.enabled) {
       const resolved = resolveBucketsRead(db, bucketsPlan, {
@@ -331,18 +334,20 @@ export async function buildBoardPayload(
         revRows: boardReadResults[revIdx] || [],
         checkpointRows: boardReadResults[checkpointsIdx] || [],
       });
-      if (resolved.ok || attempt === 2) {
+      if ((resolved.ok && !needWiderDropSnapshots) || attempt === 4) {
         queryStart = effectiveQueryStart;
         buckets = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawBucketsFetched;
         break;
       }
       queryStart = effectiveQueryStart;
-      forceMiss = true;
+      dropSnapshotsSince = Math.min(dropSnapshotsSince, effectiveQueryStart);
+      if (!resolved.ok) forceMiss = true;
       continue;
     }
 
-    if (effectiveQueryStart < queryStart && attempt < 2) {
+    if ((effectiveQueryStart < queryStart || needWiderDropSnapshots) && attempt < 4) {
       queryStart = effectiveQueryStart;
+      dropSnapshotsSince = Math.min(dropSnapshotsSince, effectiveQueryStart);
       continue;
     }
     queryStart = effectiveQueryStart;
@@ -1144,6 +1149,8 @@ export async function buildMemberDetailPayload(
   const latestGroupWin = Math.max(win.endMs, now + HOUR_MS);
   const effectiveMin = resolveEffectiveMinClientVersion(settings.minClientVersion);
 
+  const warmDetailStart = getWarmBucketsStart(db);
+  let detailDropSnapshotsSince = Math.min(now - 15 * DAY_MS, earliestGroupWin, warmDetailStart ?? earliestGroupWin);
   let detailForceMiss = false;
   let activeMembers = [];
   let detailQuotaRows = [];
@@ -1155,7 +1162,7 @@ export async function buildMemberDetailPayload(
   let groupRows = [];
   let masterSubscriptionQuota = null;
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     const detailBucketsPlan = planBucketsRead(db, {
       queryStart: earliestGroupWin,
       queryEnd: latestGroupWin,
@@ -1163,7 +1170,7 @@ export async function buildMemberDetailPayload(
     });
     const detailReadStmts = [
       {
-        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at, usage_since FROM members WHERE active = 1 ORDER BY created_at ASC',
       },
       { sql: 'SELECT * FROM subscription_quotas', optional: true },
       ...(detailBucketsPlan.enabled
@@ -1180,7 +1187,7 @@ export async function buildMemberDetailPayload(
       { sql: 'SELECT * FROM quota_pool_changes', optional: true },
       {
         sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-        params: [now - 15 * DAY_MS],
+        params: [detailDropSnapshotsSince],
         optional: true,
       },
       {
@@ -1228,6 +1235,7 @@ export async function buildMemberDetailPayload(
       ? earliestQuotaWindowStart({ quota: masterSubscriptionQuota, changes: rawDetailPoolChanges, now })
       : null;
     const effectiveStart = quotaStart != null ? Math.min(earliestGroupWin, quotaStart) : earliestGroupWin;
+    const needWiderDetailDrops = effectiveStart < detailDropSnapshotsSince;
 
     if (detailBucketsPlan.enabled) {
       const resolved = resolveBucketsRead(db, detailBucketsPlan, {
@@ -1237,18 +1245,20 @@ export async function buildMemberDetailPayload(
         revRows: detailResults[detailRevIdx] || [],
         checkpointRows: detailResults[detailCpIdx] || [],
       });
-      if (resolved.ok || attempt === 2) {
+      if ((resolved.ok && !needWiderDetailDrops) || attempt === 4) {
         earliestGroupWin = effectiveStart;
         groupRows = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawDetailBuckets;
         break;
       }
       earliestGroupWin = effectiveStart;
-      detailForceMiss = true;
+      detailDropSnapshotsSince = Math.min(detailDropSnapshotsSince, effectiveStart);
+      if (!resolved.ok) detailForceMiss = true;
       continue;
     }
 
-    if (effectiveStart < earliestGroupWin && attempt < 2) {
+    if ((effectiveStart < earliestGroupWin || needWiderDetailDrops) && attempt < 4) {
       earliestGroupWin = effectiveStart;
+      detailDropSnapshotsSince = Math.min(detailDropSnapshotsSince, effectiveStart);
       continue;
     }
     earliestGroupWin = effectiveStart;
