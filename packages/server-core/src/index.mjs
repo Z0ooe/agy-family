@@ -15,15 +15,6 @@ import {
   SERVER_VERSION,
 } from './http-utils.mjs';
 import { handleAdminRoute } from './routes/admin.mjs';
-import {
-  bumpBoardCacheRev,
-  computeBoardCacheExpiry,
-  envDefaultsSignature,
-  getCachedBoardEntry,
-  isBoardCacheEnabled,
-  readBoardCacheRev,
-  setCachedBoardEntry,
-} from './stats/board-cache.mjs';
 import { createAuthHelpers, handleAuthRoute } from './routes/auth.mjs';
 import { handleSyncRoute } from './routes/sync.mjs';
 import { checkLatestRelease } from './release-check.mjs';
@@ -78,13 +69,10 @@ export function createApp({
   nowFn = () => Date.now(),
   autoMigrate = true,
   authRateLimit = { maxFailures: 5, windowMs: 120_000, lockMs: 60_000 },
-  enableBoardCache,
 } = {}) {
   let migrated = false;
-  const cacheEnabled = isBoardCacheEnabled(db, { enableBoardCache });
-  const envSig = cacheEnabled ? envDefaultsSignature(envDefaults) : '';
   const auth = createAuthHelpers({ db, adminKey, publicBaseUrl, authRateLimit });
-  const ctx = { db, adminKey, publicBaseUrl, envDefaults, runtime, serverVersion, fetchFn, auth, cacheEnabled };
+  const ctx = { db, adminKey, publicBaseUrl, envDefaults, runtime, serverVersion, fetchFn, auth };
 
   async function initIfNeeded() {
     if (autoMigrate && !migrated) {
@@ -131,7 +119,6 @@ export function createApp({
       );
     }
     const now = nowFn();
-    const reqState = { revBumped: false };
 
     const handleRequest = async () => {
       // Health check
@@ -228,6 +215,9 @@ export function createApp({
 
       // Board JSON
       if (isGetOrHead && path === '/api/board') {
+        const settings = await loadSettings(db, envDefaults);
+        const access = await auth.requireBoardAccess(request, url, settings, now);
+        if (!access.ok) return access.response;
         const from = (url.searchParams.get('from') || '').trim();
         const to = (url.searchParams.get('to') || '').trim();
         const rawPeriod = url.searchParams.get('period');
@@ -239,36 +229,15 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
-        const cacheableBoard = cacheEnabled && period === 'today' && !from && !to && source === 'all';
-        const rev = cacheableBoard ? await readBoardCacheRev(db) : null;
-        const cached =
-          cacheableBoard && rev !== null
-            ? getCachedBoardEntry(db, { key: `board:today:all:${envSig}`, rev, now })
-            : null;
-        const settings = cached?.settings || (await loadSettings(db, envDefaults));
-        const access = await auth.requireBoardAccess(request, url, settings, now);
-        if (!access.ok) return access.response;
-        let board = cached?.board || null;
-        if (!board) {
-          board = await buildBoardPayload(db, {
-            period,
-            from,
-            to,
-            source,
-            envDefaults,
-            now,
-            preloadedSettings: settings,
-          });
-          if (cacheableBoard && rev !== null) {
-            setCachedBoardEntry(db, {
-              key: `board:today:all:${envSig}`,
-              rev,
-              now,
-              expiresAt: computeBoardCacheExpiry({ now, settings, board, maxTtlMs: 60_000 }),
-              data: { settings, board },
-            });
-          }
-        }
+        const board = await buildBoardPayload(db, {
+          period,
+          from,
+          to,
+          source,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         const payload = { ...board, serverVersion, viewer: access.viewer };
         const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);
         if (effectiveMinClientVersion && access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId)) {
@@ -360,7 +329,7 @@ export function createApp({
         return jsonRes({ ...detail, serverVersion: SERVER_VERSION }, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
 
-      const syncRes = await handleSyncRoute({ request, url, path, now, ctx, reqState });
+      const syncRes = await handleSyncRoute({ request, url, path, now, ctx });
       if (syncRes) return syncRes;
 
       const adminRes = await handleAdminRoute({ request, url, path, now, ctx });
@@ -369,18 +338,9 @@ export function createApp({
       return jsonRes({ error: 'Not found.' }, 404);
     };
 
-    const isMutatingMethod = !isGetOrHead && request.method !== 'OPTIONS';
-    const noMutationStatuses = new Set([400, 401, 403, 404, 405, 413, 429]);
     try {
-      const res = await handleRequest();
-      if (cacheEnabled && isMutatingMethod && !reqState.revBumped && res && !noMutationStatuses.has(res.status)) {
-        await bumpBoardCacheRev(db, now);
-      }
-      return withTransportHeaders(res);
+      return withTransportHeaders(await handleRequest());
     } catch (err) {
-      if (cacheEnabled && isMutatingMethod && !reqState.revBumped) {
-        await bumpBoardCacheRev(db, now);
-      }
       if (err instanceof HttpError) {
         const allowCors = !isSameOriginOnlyPath(path);
         return withTransportHeaders(jsonRes({ error: err.message }, err.status, {}, { allowCors }));

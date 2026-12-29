@@ -32,13 +32,13 @@ export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
 export const QUOTA_MULTIPLIERS_CALIBRATED_KEY = 'quota_multipliers_calibrated_v1';
-export const BOARD_CACHE_REV_KEY = 'board_cache_rev';
+export const USAGE_BUCKETS_REV_KEY = 'usage_buckets_rev';
 export const INTERNAL_SETTING_KEYS = new Set([
   SCHEMA_VERSION_SETTING_KEY,
   QUOTA_REFRESH_KEY,
   DEVICES_BACKFILLED_KEY,
   QUOTA_MULTIPLIERS_CALIBRATED_KEY,
-  BOARD_CACHE_REV_KEY,
+  USAGE_BUCKETS_REV_KEY,
 ]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([

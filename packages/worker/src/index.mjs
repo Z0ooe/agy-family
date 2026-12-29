@@ -9,8 +9,17 @@ import {
   pruneStaleRecords,
   syncServerPricingCache,
 } from '../../server-core/src/index.mjs';
-import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
-import { bumpBoardCacheRev } from '../../server-core/src/stats/board-cache.mjs';
+import { ensureSchemaVersioned, USAGE_BUCKETS_REV_KEY } from '../../server-core/src/schema.mjs';
+import {
+  clearBucketsCache,
+  extractPureBucketInsertRange,
+  getWarmBucketsEntry,
+  isUsageBucketsMutationSql,
+  makeBucketsRev,
+  SELECT_BUCKETS_REV_SQL,
+  setPendingBucketsDelta,
+  UPSERT_BUCKETS_REV_SQL,
+} from '../../server-core/src/stats/buckets-cache.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
 // burn DDL round-trips against D1 on every single HTTP request.
@@ -26,9 +35,11 @@ export function createD1Adapter(d1) {
     throw new Error('Cloudflare D1 binding "DB" is missing. Check wrangler.jsonc.');
   }
   const bindStmt = (sql, params = []) => (params.length > 0 ? d1.prepare(sql).bind(...params) : d1.prepare(sql));
+  const supportsAtomicBatch = typeof d1.batch === 'function';
 
-  return {
+  const adapter = {
     d1Ref: d1,
+    atomicBucketsRev: supportsAtomicBatch,
     async all(sql, params = []) {
       const res = await bindStmt(sql, params).all();
       return Array.isArray(res?.results) ? res.results : [];
@@ -38,13 +49,66 @@ export function createD1Adapter(d1) {
       return row ?? null;
     },
     async run(sql, params = []) {
+      if (supportsAtomicBatch && isUsageBucketsMutationSql(sql)) {
+        const now = Date.now();
+        const nextRev = makeBucketsRev(now);
+        try {
+          const results = await d1.batch([
+            bindStmt(sql, params),
+            bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
+          ]);
+          clearBucketsCache(adapter);
+          return results[0];
+        } catch (err) {
+          clearBucketsCache(adapter);
+          throw err;
+        }
+      }
       return bindStmt(sql, params).run();
     },
     async batch(statements = []) {
       if (!Array.isArray(statements) || statements.length === 0) return [];
-      if (typeof d1.batch === 'function') {
+      if (supportsAtomicBatch) {
         const prepared = statements.map((s) => bindStmt(s.sql, s.params || []));
-        return d1.batch(prepared);
+        const mutatesBuckets = statements.some((s) => isUsageBucketsMutationSql(s?.sql));
+        if (!mutatesBuckets) {
+          return d1.batch(prepared);
+        }
+        const now = Date.now();
+        const nextRev = makeBucketsRev(now);
+        const baseEntry = getWarmBucketsEntry(adapter);
+        const pureRange = baseEntry ? extractPureBucketInsertRange(statements) : null;
+        try {
+          if (baseEntry && pureRange) {
+            const results = await d1.batch([
+              ...prepared,
+              bindStmt(SELECT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY]),
+              bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
+            ]);
+            const prevRevRow = results[statements.length]?.results?.[0];
+            const observedPrevRev = typeof prevRevRow?.rev === 'string' ? prevRevRow.rev : null;
+            if (observedPrevRev !== null && observedPrevRev === baseEntry.rev) {
+              setPendingBucketsDelta(adapter, {
+                nextRev,
+                minDirtyHour: pureRange.minDirtyHour,
+                maxDirtyHour: pureRange.maxDirtyHour,
+                baseEntry,
+              });
+            } else {
+              clearBucketsCache(adapter);
+            }
+            return results.slice(0, statements.length);
+          }
+          const results = await d1.batch([
+            ...prepared,
+            bindStmt(UPSERT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY, nextRev, now]),
+          ]);
+          clearBucketsCache(adapter);
+          return results.slice(0, statements.length);
+        } catch (err) {
+          clearBucketsCache(adapter);
+          throw err;
+        }
       }
       const results = [];
       for (const s of statements) {
@@ -54,7 +118,7 @@ export function createD1Adapter(d1) {
     },
     async batchRead(statements = []) {
       if (!Array.isArray(statements) || statements.length === 0) return [];
-      if (typeof d1.batch === 'function') {
+      if (supportsAtomicBatch) {
         const prepared = statements.map((s) => bindStmt(s.sql, s.params || []));
         const results = await d1.batch(prepared);
         if (
@@ -73,6 +137,7 @@ export function createD1Adapter(d1) {
       return out;
     },
   };
+  return adapter;
 }
 
 async function ensureMigratedOnce(rawD1, db) {
@@ -170,7 +235,7 @@ export default {
         checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
         syncServerPricingCache(db, { force: false }),
         pruneStaleRecords(db),
-      ]).finally(() => bumpBoardCacheRev(db, Date.now()));
+      ]);
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(work);
       } else {
