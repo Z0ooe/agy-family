@@ -15,7 +15,6 @@
 //    delta hint so `buildBoardPayload` only reads 1-5 dirty rows instead of scanning the whole month.
 
 import { randomId } from '../crypto.mjs';
-import { runBatchRead } from '../http-utils.mjs';
 import { USAGE_BUCKETS_REV_KEY } from '../schema.mjs';
 import { HOUR_MS } from './pricing-format.mjs';
 
@@ -24,10 +23,13 @@ const WEEK_MS = 168 * HOUR_MS;
 export const BASE_BUCKETS_SELECT_SQL =
   'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?';
 
+// Uses exact equality lookups via partial index `idx_quota_checkpoints_hour (bucket_hour_ms=?)`
+// on the small boundary-hour subquery set (typically 0-5 rows) without requiring a lower bound,
+// so dynamically widened quota windows (e.g. reset-less cross-month pools) never miss checkpoints.
 export const BOUNDARY_CHECKPOINTS_SELECT_SQL = `SELECT member_id, device_id, bucket_hour_ms, source, model, quota_checkpoints
 FROM usage_buckets
 WHERE quota_checkpoints IS NOT NULL
-  AND bucket_hour_ms >= ? AND bucket_hour_ms <= ?
+  AND bucket_hour_ms <= ?
   AND bucket_hour_ms IN (
     SELECT cycle_floor_at - cycle_floor_at % 3600000 FROM quota_pool_changes WHERE cycle_floor_at IS NOT NULL
     UNION SELECT gemini_weekly_reset_at - gemini_weekly_reset_at % 3600000 - ${WEEK_MS} FROM subscription_quotas WHERE gemini_weekly_reset_at % 3600000 != 0
@@ -173,13 +175,13 @@ function computeOutwardWindow(queryStart, queryEnd) {
   return { fetchStart, fetchEnd };
 }
 
-export function planBucketsRead(db, { queryStart, queryEnd }) {
+export function planBucketsRead(db, { queryStart, queryEnd, forceMiss = false }) {
   if (!db || db.atomicBucketsRev !== true || !db.d1Ref) {
     return { enabled: false };
   }
   const revStmt = { sql: SELECT_BUCKETS_REV_SQL, params: [USAGE_BUCKETS_REV_KEY], optional: true };
-  const checkpointsStmt = { sql: BOUNDARY_CHECKPOINTS_SELECT_SQL, params: [queryStart, queryEnd], optional: true };
-  const state = getState(db, false);
+  const checkpointsStmt = { sql: BOUNDARY_CHECKPOINTS_SELECT_SQL, params: [queryEnd], optional: true };
+  const state = forceMiss ? null : getState(db, false);
 
   if (
     state?.entry &&
@@ -225,22 +227,7 @@ export function planBucketsRead(db, { queryStart, queryEnd }) {
   };
 }
 
-async function fetchFullAndCache(db, { queryStart, queryEnd }) {
-  const { fetchStart, fetchEnd } = computeOutwardWindow(queryStart, queryEnd);
-  const [fullRows, revRows, checkpointRows] = await runBatchRead(db, [
-    { sql: BASE_BUCKETS_SELECT_SQL, params: [fetchStart, fetchEnd] },
-    { sql: SELECT_BUCKETS_REV_SQL, params: [USAGE_BUCKETS_REV_KEY], optional: true },
-    { sql: BOUNDARY_CHECKPOINTS_SELECT_SQL, params: [queryStart, queryEnd], optional: true },
-  ]);
-  const frozen = freezeBaseRows(fullRows || []);
-  const liveRev = extractLiveRev(revRows);
-  if (liveRev !== null) {
-    setWarmBucketsEntry(db, { rev: liveRev, fetchStart, fetchEnd, buckets: frozen });
-  }
-  return attachCheckpoints(filterByRange(frozen, queryStart, queryEnd), checkpointRows || []);
-}
-
-export async function resolveBucketsRead(
+export function resolveBucketsRead(
   db,
   plan,
   { queryStart, queryEnd, fetchedRows = [], revRows = [], checkpointRows = [] },
@@ -248,14 +235,27 @@ export async function resolveBucketsRead(
   const liveRev = extractLiveRev(revRows);
 
   if (plan.mode === 'hit-candidate') {
-    if (liveRev !== null && liveRev === plan.entry.rev) {
-      return attachCheckpoints(filterByRange(plan.entry.buckets, queryStart, queryEnd), checkpointRows);
+    if (
+      liveRev !== null &&
+      liveRev === plan.entry.rev &&
+      plan.entry.fetchStart <= queryStart &&
+      plan.entry.fetchEnd >= queryEnd
+    ) {
+      return {
+        ok: true,
+        buckets: attachCheckpoints(filterByRange(plan.entry.buckets, queryStart, queryEnd), checkpointRows),
+      };
     }
-    return fetchFullAndCache(db, { queryStart, queryEnd });
+    return { ok: false, retryFull: true };
   }
 
   if (plan.mode === 'delta-candidate') {
-    if (liveRev !== null && liveRev === plan.delta.nextRev) {
+    if (
+      liveRev !== null &&
+      liveRev === plan.delta.nextRev &&
+      plan.delta.baseEntry.fetchStart <= queryStart &&
+      plan.delta.baseEntry.fetchEnd >= queryEnd
+    ) {
       const { baseEntry, minDirtyHour, maxDirtyHour } = plan.delta;
       const freshDirty = freezeBaseRows(fetchedRows || []);
       const merged = [];
@@ -273,13 +273,23 @@ export async function resolveBucketsRead(
         fetchEnd: baseEntry.fetchEnd,
         buckets: merged,
       });
-      return attachCheckpoints(filterByRange(merged, queryStart, queryEnd), checkpointRows);
+      return {
+        ok: true,
+        buckets: attachCheckpoints(filterByRange(merged, queryStart, queryEnd), checkpointRows),
+      };
     }
-    return fetchFullAndCache(db, { queryStart, queryEnd });
+    return { ok: false, retryFull: true };
   }
 
   // mode === 'miss'
   const frozen = freezeBaseRows(fetchedRows || []);
+  if (plan.fetchStart > queryStart || plan.fetchEnd < queryEnd) {
+    return {
+      ok: false,
+      retryFull: true,
+      fallbackBuckets: attachCheckpoints(filterByRange(frozen, plan.fetchStart, queryEnd), checkpointRows),
+    };
+  }
   if (liveRev !== null) {
     setWarmBucketsEntry(db, {
       rev: liveRev,
@@ -288,5 +298,8 @@ export async function resolveBucketsRead(
       buckets: frozen,
     });
   }
-  return attachCheckpoints(filterByRange(frozen, queryStart, queryEnd), checkpointRows);
+  return {
+    ok: true,
+    buckets: attachCheckpoints(filterByRange(frozen, queryStart, queryEnd), checkpointRows),
+  };
 }

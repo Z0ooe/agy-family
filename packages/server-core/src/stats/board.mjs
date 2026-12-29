@@ -10,7 +10,7 @@ import { ARCHIVED_DEVICE_ID, resolveEffectiveMinClientVersion, runBatchRead } fr
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceDiagnostics } from '../device-activity.mjs';
-import { deviceCoverageSql } from '../usage-coverage.mjs';
+import { deviceCoverageSql, earliestQuotaWindowStart } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
   buildPublicQuotaMultipliersSummary,
@@ -227,88 +227,130 @@ export async function buildBoardPayload(
     comparisonLabelKey = 'prevRange';
   }
 
-  const queryStart = Math.min(win.startMs, trendStartMs, cycleInfo.cycleStartMs, prevStartMs, now - 8 * DAY_MS);
+  const baseQueryStart = Math.min(win.startMs, trendStartMs, cycleInfo.cycleStartMs, prevStartMs, now - 8 * DAY_MS);
   const queryEnd = Math.max(win.endMs, trendEndMs, prevEndMs, now + HOUR_MS);
   const integritySince = now - 7 * DAY_MS;
   const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);
 
-  const bucketsPlan = planBucketsRead(db, { queryStart, queryEnd });
-  // Batch all independent read queries into a single D1 round-trip to stay well below
-  // Cloudflare Workers Free Tier's 50-subrequest limit even on complex sync requests.
-  const boardReadStmts = [
-    {
-      sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
-    },
-    ...(bucketsPlan.enabled
-      ? bucketsPlan.bucketsStmt
-        ? [bucketsPlan.bucketsStmt]
-        : []
-      : [
-          {
-            sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
-            params: [queryStart, queryEnd],
-          },
-        ]),
-    {
-      sql: 'SELECT member_id, device_id, kind, severity, detected_at FROM integrity_events WHERE detected_at >= ?',
-      params: [integritySince],
-      optional: true,
-    },
-    { sql: deviceCoverageSql, optional: true },
-    { sql: 'SELECT * FROM subscription_quotas', optional: true },
-    { sql: 'SELECT * FROM quota_pool_changes', optional: true },
-    {
-      sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-      params: [now - 15 * DAY_MS],
-      optional: true,
-    },
-    {
-      sql: 'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 12',
-      optional: true,
-    },
-  ];
-  let revIdx = -1;
-  let checkpointsIdx = -1;
-  if (bucketsPlan.enabled) {
-    revIdx = boardReadStmts.length;
-    boardReadStmts.push(bucketsPlan.revStmt);
-    checkpointsIdx = boardReadStmts.length;
-    boardReadStmts.push(bucketsPlan.checkpointsStmt);
-  }
-  let versionBlockedIdx = -1;
-  if (effectiveMinClientVersion) {
-    versionBlockedIdx = boardReadStmts.length;
-    boardReadStmts.push({
-      sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE blocked_at IS NOT NULL AND success_at IS NULL',
-      optional: true,
+  // Batch all independent read queries into a single atomic D1 snapshot. If cache revision
+  // mismatches or an active reset-less weekly pool requires an earlier bucket start than the
+  // initial window, re-execute the ENTIRE snapshot batch together so members, quotas, pool
+  // changes, buckets, and checkpoints always come from the exact same database snapshot.
+  let queryStart = baseQueryStart;
+  let forceMiss = false;
+  let membersRaw = [];
+  let buckets = [];
+  let integrityRows = [];
+  let knownDeviceRows = [];
+  let subQuotaRows = [];
+  let rawSubPoolChanges = [];
+  let rawSubDropSnapshots = [];
+  let creditSnapshotRows = [];
+  let versionBlockedRows = [];
+  let masterSubscriptionQuota = null;
+  let memberQuotasById = null;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const bucketsPlan = planBucketsRead(db, { queryStart, queryEnd, forceMiss });
+    const boardReadStmts = [
+      {
+        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+      },
+      ...(bucketsPlan.enabled
+        ? bucketsPlan.bucketsStmt
+          ? [bucketsPlan.bucketsStmt]
+          : []
+        : [
+            {
+              sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
+              params: [queryStart, queryEnd],
+            },
+          ]),
+      {
+        sql: 'SELECT member_id, device_id, kind, severity, detected_at FROM integrity_events WHERE detected_at >= ?',
+        params: [integritySince],
+        optional: true,
+      },
+      { sql: deviceCoverageSql, optional: true },
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      { sql: 'SELECT * FROM quota_pool_changes', optional: true },
+      {
+        sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
+        params: [now - 15 * DAY_MS],
+        optional: true,
+      },
+      {
+        sql: 'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 12',
+        optional: true,
+      },
+    ];
+    let revIdx = -1;
+    let checkpointsIdx = -1;
+    if (bucketsPlan.enabled) {
+      revIdx = boardReadStmts.length;
+      boardReadStmts.push(bucketsPlan.revStmt);
+      checkpointsIdx = boardReadStmts.length;
+      boardReadStmts.push(bucketsPlan.checkpointsStmt);
+    }
+    let versionBlockedIdx = -1;
+    if (effectiveMinClientVersion) {
+      versionBlockedIdx = boardReadStmts.length;
+      boardReadStmts.push({
+        sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE blocked_at IS NOT NULL AND success_at IS NULL',
+        optional: true,
+      });
+    }
+    const boardReadResults = await runBatchRead(db, boardReadStmts);
+    let cursor = 0;
+    membersRaw = boardReadResults[cursor++] || [];
+    const rawBucketsFetched = !bucketsPlan.enabled || bucketsPlan.bucketsStmt ? boardReadResults[cursor++] || [] : [];
+    integrityRows = boardReadResults[cursor++] || [];
+    knownDeviceRows = boardReadResults[cursor++] || [];
+    subQuotaRows = boardReadResults[cursor++] || [];
+    rawSubPoolChanges = boardReadResults[cursor++] || [];
+    rawSubDropSnapshots = boardReadResults[cursor++] || [];
+    creditSnapshotRows = boardReadResults[cursor++] || [];
+    versionBlockedRows = versionBlockedIdx >= 0 ? boardReadResults[versionBlockedIdx] || [] : [];
+
+    const reconciled = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now, {
+      poolChanges: rawSubPoolChanges,
     });
-  }
-  const boardReadResults = await runBatchRead(db, boardReadStmts);
-  let cursor = 0;
-  const membersRaw = boardReadResults[cursor++] || [];
-  const rawBucketsFetched = !bucketsPlan.enabled || bucketsPlan.bucketsStmt ? boardReadResults[cursor++] || [] : [];
-  let integrityRows = boardReadResults[cursor++] || [];
-  const knownDeviceRows = boardReadResults[cursor++] || [];
-  const subQuotaRows = boardReadResults[cursor++] || [];
-  const rawSubPoolChanges = boardReadResults[cursor++] || [];
-  const rawSubDropSnapshots = boardReadResults[cursor++] || [];
-  const creditSnapshotRows = boardReadResults[cursor++] || [];
-  const versionBlockedRows = versionBlockedIdx >= 0 ? boardReadResults[versionBlockedIdx] || [] : [];
-  const buckets = bucketsPlan.enabled
-    ? await resolveBucketsRead(db, bucketsPlan, {
-        queryStart,
+    masterSubscriptionQuota = reconciled.masterSubscriptionQuota;
+    memberQuotasById = reconciled.memberQuotasById;
+
+    const quotaStart = masterSubscriptionQuota.configured
+      ? earliestQuotaWindowStart({ quota: masterSubscriptionQuota, changes: rawSubPoolChanges, now })
+      : null;
+    const effectiveQueryStart = quotaStart != null ? Math.min(queryStart, quotaStart) : queryStart;
+
+    if (bucketsPlan.enabled) {
+      const resolved = resolveBucketsRead(db, bucketsPlan, {
+        queryStart: effectiveQueryStart,
         queryEnd,
         fetchedRows: rawBucketsFetched,
         revRows: boardReadResults[revIdx] || [],
         checkpointRows: boardReadResults[checkpointsIdx] || [],
-      })
-    : rawBucketsFetched;
+      });
+      if (resolved.ok || attempt === 2) {
+        queryStart = effectiveQueryStart;
+        buckets = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawBucketsFetched;
+        break;
+      }
+      queryStart = effectiveQueryStart;
+      forceMiss = true;
+      continue;
+    }
+
+    if (effectiveQueryStart < queryStart && attempt < 2) {
+      queryStart = effectiveQueryStart;
+      continue;
+    }
+    queryStart = effectiveQueryStart;
+    buckets = rawBucketsFetched;
+    break;
+  }
 
   const quotasMap = resolveFamilyQuotas(membersRaw);
-
-  const { masterSubscriptionQuota, memberQuotasById } = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now, {
-    poolChanges: rawSubPoolChanges,
-  });
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
   const activeMemberCount = (membersRaw || []).length;
@@ -1065,7 +1107,7 @@ export async function buildMemberDetailPayload(
   memberId,
   { period = 'today', from = '', to = '', envDefaults = {}, now = Date.now(), preloadedSettings = null } = {},
 ) {
-  const member = await db.get(
+  let member = await db.get(
     'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE id = ? AND active = 1',
     [memberId],
   );
@@ -1098,81 +1140,124 @@ export async function buildMemberDetailPayload(
     cycleResetDay: settings.cycleResetDay,
   });
 
-  const earliestGroupWin = Math.min(todayWin.startMs, weeklyWin.startMs, cycleWin.startMs, win.startMs, now - 8 * DAY_MS);
+  let earliestGroupWin = Math.min(todayWin.startMs, weeklyWin.startMs, cycleWin.startMs, win.startMs, now - 8 * DAY_MS);
   const latestGroupWin = Math.max(win.endMs, now + HOUR_MS);
   const effectiveMin = resolveEffectiveMinClientVersion(settings.minClientVersion);
 
-  const detailBucketsPlan = planBucketsRead(db, { queryStart: earliestGroupWin, queryEnd: latestGroupWin });
-  const detailReadStmts = [
-    {
-      sql: 'SELECT id, name, role, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1 ORDER BY created_at ASC',
-    },
-    { sql: 'SELECT * FROM subscription_quotas', optional: true },
-    ...(detailBucketsPlan.enabled
-      ? detailBucketsPlan.bucketsStmt
-        ? [detailBucketsPlan.bucketsStmt]
-        : []
-      : [
-          {
-            sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
-            params: [earliestGroupWin, latestGroupWin],
-          },
-        ]),
-    { sql: deviceCoverageSql, optional: true },
-    { sql: 'SELECT * FROM quota_pool_changes', optional: true },
-    {
-      sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-      params: [now - 15 * DAY_MS],
-      optional: true,
-    },
-    {
-      sql: 'SELECT id, member_id, device_id, kind, severity, summary, detected_at FROM integrity_events WHERE member_id = ? ORDER BY detected_at DESC LIMIT 10',
-      params: [member.id],
-      optional: true,
-    },
-  ];
-  let detailRevIdx = -1;
-  let detailCpIdx = -1;
-  if (detailBucketsPlan.enabled) {
-    detailRevIdx = detailReadStmts.length;
-    detailReadStmts.push(detailBucketsPlan.revStmt);
-    detailCpIdx = detailReadStmts.length;
-    detailReadStmts.push(detailBucketsPlan.checkpointsStmt);
-  }
-  let detailBlockedIdx = -1;
-  if (effectiveMin) {
-    detailBlockedIdx = detailReadStmts.length;
-    detailReadStmts.push({
-      sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE member_id = ? AND blocked_at IS NOT NULL AND success_at IS NULL',
-      params: [member.id],
-      optional: true,
+  let detailForceMiss = false;
+  let activeMembers = [];
+  let detailQuotaRows = [];
+  let allDevices = [];
+  let rawDetailPoolChanges = [];
+  let rawDetailDropSnapshots = [];
+  let rawIntegrityRows = [];
+  let detailBlockedRows = [];
+  let groupRows = [];
+  let masterSubscriptionQuota = null;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const detailBucketsPlan = planBucketsRead(db, {
+      queryStart: earliestGroupWin,
+      queryEnd: latestGroupWin,
+      forceMiss: detailForceMiss,
     });
-  }
-  const detailResults = await runBatchRead(db, detailReadStmts);
-  let dCursor = 0;
-  const activeMembers = detailResults[dCursor++] || [];
-  const detailQuotaRows = detailResults[dCursor++] || [];
-  const rawDetailBuckets = !detailBucketsPlan.enabled || detailBucketsPlan.bucketsStmt ? detailResults[dCursor++] || [] : [];
-  const allDevices = detailResults[dCursor++] || [];
-  const rawDetailPoolChanges = detailResults[dCursor++] || [];
-  const rawDetailDropSnapshots = detailResults[dCursor++] || [];
-  const rawIntegrityRows = detailResults[dCursor++] || [];
-  const detailBlockedRows = detailBlockedIdx >= 0 ? detailResults[detailBlockedIdx] || [] : [];
-  const groupRows = detailBucketsPlan.enabled
-    ? await resolveBucketsRead(db, detailBucketsPlan, {
-        queryStart: earliestGroupWin,
+    const detailReadStmts = [
+      {
+        sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+      },
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      ...(detailBucketsPlan.enabled
+        ? detailBucketsPlan.bucketsStmt
+          ? [detailBucketsPlan.bucketsStmt]
+          : []
+        : [
+            {
+              sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
+              params: [earliestGroupWin, latestGroupWin],
+            },
+          ]),
+      { sql: deviceCoverageSql, optional: true },
+      { sql: 'SELECT * FROM quota_pool_changes', optional: true },
+      {
+        sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
+        params: [now - 15 * DAY_MS],
+        optional: true,
+      },
+      {
+        sql: 'SELECT id, member_id, device_id, kind, severity, summary, detected_at FROM integrity_events WHERE member_id = ? ORDER BY detected_at DESC LIMIT 10',
+        params: [member.id],
+        optional: true,
+      },
+    ];
+    let detailRevIdx = -1;
+    let detailCpIdx = -1;
+    if (detailBucketsPlan.enabled) {
+      detailRevIdx = detailReadStmts.length;
+      detailReadStmts.push(detailBucketsPlan.revStmt);
+      detailCpIdx = detailReadStmts.length;
+      detailReadStmts.push(detailBucketsPlan.checkpointsStmt);
+    }
+    let detailBlockedIdx = -1;
+    if (effectiveMin) {
+      detailBlockedIdx = detailReadStmts.length;
+      detailReadStmts.push({
+        sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE member_id = ? AND blocked_at IS NOT NULL AND success_at IS NULL',
+        params: [member.id],
+        optional: true,
+      });
+    }
+    const detailResults = await runBatchRead(db, detailReadStmts);
+    let dCursor = 0;
+    activeMembers = detailResults[dCursor++] || [];
+    detailQuotaRows = detailResults[dCursor++] || [];
+    const rawDetailBuckets = !detailBucketsPlan.enabled || detailBucketsPlan.bucketsStmt ? detailResults[dCursor++] || [] : [];
+    allDevices = detailResults[dCursor++] || [];
+    rawDetailPoolChanges = detailResults[dCursor++] || [];
+    rawDetailDropSnapshots = detailResults[dCursor++] || [];
+    rawIntegrityRows = detailResults[dCursor++] || [];
+    detailBlockedRows = detailBlockedIdx >= 0 ? detailResults[detailBlockedIdx] || [] : [];
+
+    member = activeMembers.find((m) => m.id === memberId) || null;
+    if (!member) return null;
+
+    masterSubscriptionQuota = reconcileFamilySubscriptionQuota(detailQuotaRows, activeMembers, now, {
+      poolChanges: rawDetailPoolChanges,
+    }).masterSubscriptionQuota;
+
+    const quotaStart = masterSubscriptionQuota.configured
+      ? earliestQuotaWindowStart({ quota: masterSubscriptionQuota, changes: rawDetailPoolChanges, now })
+      : null;
+    const effectiveStart = quotaStart != null ? Math.min(earliestGroupWin, quotaStart) : earliestGroupWin;
+
+    if (detailBucketsPlan.enabled) {
+      const resolved = resolveBucketsRead(db, detailBucketsPlan, {
+        queryStart: effectiveStart,
         queryEnd: latestGroupWin,
         fetchedRows: rawDetailBuckets,
         revRows: detailResults[detailRevIdx] || [],
         checkpointRows: detailResults[detailCpIdx] || [],
-      })
-    : rawDetailBuckets;
+      });
+      if (resolved.ok || attempt === 2) {
+        earliestGroupWin = effectiveStart;
+        groupRows = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawDetailBuckets;
+        break;
+      }
+      earliestGroupWin = effectiveStart;
+      detailForceMiss = true;
+      continue;
+    }
+
+    if (effectiveStart < earliestGroupWin && attempt < 2) {
+      earliestGroupWin = effectiveStart;
+      continue;
+    }
+    earliestGroupWin = effectiveStart;
+    groupRows = rawDetailBuckets;
+    break;
+  }
 
   const quotasMap = resolveFamilyQuotas(activeMembers);
   const qAlloc = quotasMap.get(member.id) || { quotaPct: 100 / Math.max(1, activeMembers.length), isAutoQuota: true };
-  const { masterSubscriptionQuota } = reconcileFamilySubscriptionQuota(detailQuotaRows, activeMembers, now, {
-    poolChanges: rawDetailPoolChanges,
-  });
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
 

@@ -322,6 +322,94 @@ export const deviceCoverageSql = `SELECT d.*, c.through_at, c.scan_at, c.uploade
   c.pre_invocation_at, c.policy_received_at, c.quota_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
+function computeWindowBounds({ pool, family, period, hours, quota, changes, now }) {
+  const fam = quota?.[family];
+  const pct = fam?.[period + 'Pct'];
+  if (pct == null) return null;
+  const resetAt = fam[period + 'ResetAt'] || null;
+  const anyPoolRow = (changes || []).find((r) => r.pool === pool) || null;
+  const poolRow = anyPoolRow && sameReset(anyPoolRow.reset_at, resetAt) ? anyPoolRow : null;
+  const change = poolRow && poolRow.remaining_pct === pct ? poolRow : null;
+  const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
+  const previousPct = change?.previous_pct ?? null;
+  const prevAt = Number(change?.previous_at) || 0;
+  const isFullResetless = !resetAt && pct >= 100;
+  const obsTs = Number(observedAt) > 0 ? Math.min(Number(observedAt), now) : 0;
+  const rawExpiredQuotaReset = Number(quota.windowExpiredResetAt?.[pool]) || 0;
+  const expiredQuotaResetAt = rawExpiredQuotaReset > 0 && rawExpiredQuotaReset <= now ? rawExpiredQuotaReset : 0;
+  const rawChangeReset = Number(anyPoolRow?.reset_at) || 0;
+  const expiredChangeResetAt =
+    rawChangeReset > 0 && rawChangeReset <= now && (Number(anyPoolRow?.observed_at) || 0) >= obsTs
+      ? rawChangeReset
+      : 0;
+  const expiredResetAt = Math.max(expiredQuotaResetAt, expiredChangeResetAt);
+  const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
+  const rollingStartMs = Math.floor((now - hours * HOUR) / HOUR) * HOUR;
+  const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR) * HOUR : rollingStartMs;
+  const baseCycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+  // Respect a persisted mid-cycle reset floor (`cycle_floor_at`, auto-recorded on official same-resetAt
+  // rebounds or explicitly marked by the admin, #60) so pre-reset buckets are excluded from the new share.
+  const rawCycleFloor = Number(poolRow?.cycle_floor_at) || 0;
+  const cycleFloorAt =
+    !isFullResetless &&
+    rawCycleFloor > baseCycleStartMs &&
+    rawCycleFloor <= now &&
+    (!resetAt || rawCycleFloor < resetAt)
+      ? rawCycleFloor
+      : 0;
+  const cycleFloorHourMs = cycleFloorAt > 0 ? Math.floor(cycleFloorAt / HOUR) * HOUR : 0;
+  const weekStart = period === 'weekly' ? weeklyStartAt(resetAt, cycleFloorAt, now) : 0;
+  const usageFloor = weekStart ? weeklyUsageFloor(resetAt, cycleFloorAt, now) : cycleFloorAt;
+  const cycleStartMs = isFullResetless
+    ? Math.max(rollingStartMs, idleFloorMs)
+    : cycleFloorAt > 0
+      ? Math.max(baseCycleStartMs, cycleFloorHourMs)
+      : baseCycleStartMs;
+  const bucketEndMs = isFullResetless
+    ? now
+    : cycleFloorAt > 0
+      ? Math.min(now, Math.max(observedAt, cycleFloorAt))
+      : Math.min(observedAt, now);
+  return {
+    pct,
+    resetAt,
+    poolRow,
+    change,
+    observedAt,
+    previousPct,
+    prevAt,
+    isFullResetless,
+    obsTs,
+    expiredResetAt,
+    idleFloorMs,
+    cycleFloorAt,
+    weekStart,
+    usageFloor,
+    cycleStartMs,
+    bucketEndMs,
+  };
+}
+
+/**
+ * Compute the earliest hourly bucket timestamp required to evaluate every active
+ * subscription quota window accurately (including reset-less weekly pools whose
+ * remaining % has been unchanged across a calendar month boundary).
+ */
+export function earliestQuotaWindowStart({ quota, changes = [], now = Date.now() } = {}) {
+  if (!quota?.configured) return null;
+  let earliest = null;
+  for (const [pool, family, period, hours] of windows) {
+    const bounds = computeWindowBounds({ pool, family, period, hours, quota, changes, now });
+    if (!bounds) continue;
+    if (Number.isFinite(bounds.cycleStartMs) && bounds.cycleStartMs > 0) {
+      if (earliest === null || bounds.cycleStartMs < earliest) {
+        earliest = bounds.cycleStartMs;
+      }
+    }
+  }
+  return earliest;
+}
+
 export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, displayCostOf = null, now, quotasMap = null, quotasByPool = null }) {
   const byMember = new Map(members.map((m) => [m.id, new Map()]));
   const memberNameById = new Map(members.map((m) => [m.id, String(m.name || m.id).trim() || m.id]));
@@ -338,53 +426,25 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
   const out = {};
   if (!quota?.configured) return out;
   for (const [pool, family, period, hours] of windows) {
-    const fam = quota[family];
-    const pct = fam?.[period + 'Pct'];
-    if (pct == null) continue;
-    const resetAt = fam[period + 'ResetAt'] || null;
-    const anyPoolRow = changes.find((r) => r.pool === pool) || null;
-    const poolRow = anyPoolRow && sameReset(anyPoolRow.reset_at, resetAt) ? anyPoolRow : null;
-    const change = poolRow && poolRow.remaining_pct === pct ? poolRow : null;
-    const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
-    const previousPct = change?.previous_pct ?? null;
-    const prevAt = Number(change?.previous_at) || 0;
-    const isFullResetless = !resetAt && pct >= 100;
-    const obsTs = Number(observedAt) > 0 ? Math.min(Number(observedAt), now) : 0;
-    const rawExpiredQuotaReset = Number(quota.windowExpiredResetAt?.[pool]) || 0;
-    const expiredQuotaResetAt = rawExpiredQuotaReset > 0 && rawExpiredQuotaReset <= now ? rawExpiredQuotaReset : 0;
-    const rawChangeReset = Number(anyPoolRow?.reset_at) || 0;
-    const expiredChangeResetAt =
-      rawChangeReset > 0 && rawChangeReset <= now && (Number(anyPoolRow?.observed_at) || 0) >= obsTs
-        ? rawChangeReset
-        : 0;
-    const expiredResetAt = Math.max(expiredQuotaResetAt, expiredChangeResetAt);
-    const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
-    const rollingStartMs = Math.floor((now - hours * HOUR) / HOUR) * HOUR;
-    const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR) * HOUR : rollingStartMs;
-    const baseCycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
-    // Respect a persisted mid-cycle reset floor (`cycle_floor_at`, auto-recorded on official same-resetAt
-    // rebounds or explicitly marked by the admin, #60) so pre-reset buckets are excluded from the new share.
-    const rawCycleFloor = Number(poolRow?.cycle_floor_at) || 0;
-    const cycleFloorAt =
-      !isFullResetless &&
-      rawCycleFloor > baseCycleStartMs &&
-      rawCycleFloor <= now &&
-      (!resetAt || rawCycleFloor < resetAt)
-        ? rawCycleFloor
-        : 0;
-    const cycleFloorHourMs = cycleFloorAt > 0 ? Math.floor(cycleFloorAt / HOUR) * HOUR : 0;
-    const weekStart = period === 'weekly' ? weeklyStartAt(resetAt, cycleFloorAt, now) : 0;
-    const usageFloor = weekStart ? weeklyUsageFloor(resetAt, cycleFloorAt, now) : cycleFloorAt;
-    const cycleStartMs = isFullResetless
-      ? Math.max(rollingStartMs, idleFloorMs)
-      : cycleFloorAt > 0
-        ? Math.max(baseCycleStartMs, cycleFloorHourMs)
-        : baseCycleStartMs;
-    const bucketEndMs = isFullResetless
-      ? now
-      : cycleFloorAt > 0
-        ? Math.min(now, Math.max(observedAt, cycleFloorAt))
-        : Math.min(observedAt, now);
+    const bounds = computeWindowBounds({ pool, family, period, hours, quota, changes, now });
+    if (!bounds) continue;
+    const {
+      pct,
+      resetAt,
+      poolRow,
+      observedAt,
+      previousPct,
+      prevAt,
+      isFullResetless,
+      obsTs,
+      expiredResetAt,
+      idleFloorMs,
+      cycleFloorAt,
+      weekStart,
+      usageFloor,
+      cycleStartMs,
+      bucketEndMs,
+    } = bounds;
     const rawCoveredAt = poolRow?.covered_at != null && Number.isFinite(Number(poolRow.covered_at)) ? Number(poolRow.covered_at) : null;
     // Allow a preserved 100% pre-start watermark (`covered_pct >= 99.5`) when a rolling 7-day
     // reset timer begins >= 1h after the pool sat idle at 100% (`resetAt != null` already matches this cycle).

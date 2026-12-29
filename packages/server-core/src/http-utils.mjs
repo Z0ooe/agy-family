@@ -37,7 +37,7 @@ export function resolveEffectiveMinClientVersion(raw, serverVersion = SERVER_VER
 export const MAX_TOKENS_PER_BUCKET = 500_000_000;
 export const MAX_STEPS_PER_BUCKET = 50_000;
 export const MAX_UNKNOWN_MODELS_PER_SYNC = 12;
-export const BATCH_CHUNK_SIZE = 50;
+export const BATCH_CHUNK_SIZE = 250;
 export const TICKET_TOKEN_RE = /^agt_[a-f0-9]{32,96}$/;
 export const SESSION_TOKEN_RE = /^ags_[a-f0-9]{32,96}$/;
 

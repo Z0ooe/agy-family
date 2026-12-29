@@ -5,8 +5,9 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import { ensureSchemaVersioned, USAGE_BUCKETS_REV_KEY } from '../packages/server-core/src/schema.mjs';
 import { loadSettings } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { clearBucketsCache } from '../packages/server-core/src/stats/buckets-cache.mjs';
-import { createD1Adapter } from '../packages/worker/src/index.mjs';
+import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
 import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
+import guardEntry from '../maintenance/guard.mjs';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -611,6 +612,559 @@ test('buckets cache: cross-isolate write invalidates warm cache and live quota_c
       coldBoard.data.members.map((m) => ({ id: m.id, sub: m.subscriptionUsage, lock: m.lock })),
     );
   } finally {
+    env.d1.close();
+  }
+});
+
+test('P1-05 regression: rev mismatch re-reads full atomic snapshot so concurrent member deletion never causes false auto-lock', async () => {
+  const now = Date.UTC(2026, 11, 28, 14, 0, 0);
+  const env = await setupFamily(now);
+  try {
+    const curHour = now;
+    const carolRes = await env.req(env.makeApp(), '/api/admin/members', {
+      method: 'POST',
+      headers: env.adminHeaders,
+      body: { name: 'Carol', role: 'member', email: 'carol@example.test' },
+    });
+    const carol = { ...carolRes.data.member, token: carolRes.data.token, hash: await sha256Hex('carol@example.test') };
+    // Equal today usage for all 3 members (33.3% each, relative mode >= $5 total)
+    for (const m of [env.owner, env.bob, carol]) {
+      await env.req(env.makeApp(), '/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${m.token}` },
+        body: {
+          deviceId: 'dev_' + m.name,
+          syncedAt: now,
+          usageThroughAt: now,
+          account: { emailHash: m.hash },
+          buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 100_000, steps: 5 }],
+        },
+      });
+    }
+
+    // Wrap isolate 1 binding so we can pause right after the first board batchRead returns
+    let pauseNextBoardRead = false;
+    let firstBatchEntered;
+    const firstBatchPaused = new Promise((resolve) => {
+      firstBatchEntered = resolve;
+    });
+    let releaseFirstBatch;
+    const firstBatchGate = new Promise((resolve) => {
+      releaseFirstBatch = resolve;
+    });
+    const baseIso1 = env.d1.createSecondaryIsolateBinding();
+    const iso1 = {
+      prepare(sql) {
+        return baseIso1.prepare(sql);
+      },
+      async batch(stmts) {
+        const res = await baseIso1.batch(stmts);
+        if (pauseNextBoardRead && stmts.some((s) => /FROM\s+members\s+WHERE\s+active\s*=\s*1/i.test(s.sql))) {
+          pauseNextBoardRead = false;
+          firstBatchEntered();
+          await firstBatchGate;
+        }
+        return res;
+      },
+    };
+    const iso2 = env.d1.createSecondaryIsolateBinding();
+
+    // 1. Warm isolate 1 cache (3 members, 33.3% share each, unlocked)
+    const before = await env.req(env.makeApp(iso1), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(before.status, 200);
+    assert.equal(before.data.lock.locked, false);
+
+    // 2. Isolate 2 writes a small Carol bucket -> bumps usage_buckets_rev so isolate 1 cache is stale
+    await env.req(env.makeApp(iso2), '/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${carol.token}` },
+      body: {
+        deviceId: 'dev_Carol',
+        syncedAt: now + 1000,
+        usageThroughAt: now + 1000,
+        account: { emailHash: carol.hash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_100, outputTokens: 100_000, steps: 6 }],
+      },
+    });
+
+    // 3. Start Bob's /api/member/status on isolate 1 and pause right after its first batchRead (which saw 3 members + mismatched rev)
+    pauseNextBoardRead = true;
+    const interleavedPromise = env.req(env.makeApp(iso1), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    await firstBatchPaused;
+
+    // 4. While paused, isolate 2 deletes Carol along with all of Carol's usage_buckets
+    const delRes = await env.req(env.makeApp(iso2), `/api/admin/members/${carol.id}`, {
+      method: 'DELETE',
+      headers: env.adminHeaders,
+    });
+    assert.equal(delRes.status, 200);
+
+    // 5. Resume isolate 1: rev mismatch must re-read the ENTIRE snapshot (2 members + 2 members' buckets)
+    releaseFirstBatch();
+    const interleaved = await interleavedPromise;
+    assert.equal(interleaved.status, 200);
+    assert.equal(interleaved.data.quotaPct, 50, 'Snapshot retry must refresh members count to 2 (50% share)');
+    assert.equal(interleaved.data.quotaUsedPct, 100, 'Bob share usage must remain 100%, not torn 150%');
+    assert.equal(interleaved.data.lock.locked, false, 'Interleaved delete must never trigger false auto-lock');
+  } finally {
+    env.d1.close();
+  }
+});
+
+test('P1-06 regression: Worker defaults to write-only (writes rev, bypasses read cache) so legacy in-flight writes never go stale, and BUCKETS_CACHE_MODE=on enables 0-row cache', async () => {
+  const now = Date.UTC(2026, 11, 28, 4, 0, 0);
+  const env = await setupFamily(now);
+  const origNow = Date.now;
+  let clock = now;
+  Date.now = () => clock;
+  try {
+    await env.req(env.makeApp(), '/api/admin/settings', {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: { overQuotaAction: 'auto-lock', defaultDailyCapUsd: 1 },
+    });
+    const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+    const workerReq = async (path, { method = 'GET', headers = {}, body, cacheMode } = {}) => {
+      const workerEnv = {
+        DB: env.d1.binding,
+        AGY_FAMILY_ADMIN_KEY: 'admin-key-test',
+        ...(cacheMode !== undefined ? { BUCKETS_CACHE_MODE: cacheMode } : {}),
+      };
+      const res = await workerEntry.fetch(
+        new Request(`https://board.test${path}`, {
+          method,
+          headers: body !== undefined ? { 'content-type': 'application/json', ...headers } : headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        }),
+        workerEnv,
+      );
+      return { status: res.status, data: await res.json() };
+    };
+
+    // Phase 1 (default / write-only): new Worker writes usage_buckets_rev on sync, does NOT serve stale read cache
+    const p1Sync = await workerReq('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.owner.token}` },
+      body: {
+        deviceId: 'dev_owner',
+        syncedAt: clock,
+        usageThroughAt: clock,
+        account: { emailHash: env.owner.hash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, outputTokens: 10_000, steps: 1 }],
+      },
+    });
+    assert.equal(p1Sync.status, 200);
+    const revRow = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY);
+    assert.ok(revRow?.value, 'Phase 1 write-only Worker must still atomically write usage_buckets_rev');
+
+    // Read under Phase 1 (write-only) before legacy write
+    const preStatus = await workerReq('/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+      cacheMode: 'write-only',
+    });
+    assert.equal(preStatus.data.lock.locked, false);
+
+    // Simulate legacy v0.7.30 in-flight write committing directly to usage_buckets WITHOUT touching usage_buckets_rev
+    env.d1.raw
+      .prepare(
+        `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+         VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 20000000, 5000000, 0, 0, 20, 50.0, ?)`,
+      )
+      .run(env.bob.id, curHour, clock + 1000);
+
+    // At +15s, +5m, +1h under Phase 1 (both default omitted and explicit write-only): MUST immediately see legacy write and lock Bob!
+    for (const deltaMs of [15_000, 5 * 60_000, 60 * 60_000]) {
+      clock = now + deltaMs;
+      const stDefault = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+      const stWriteOnly = await workerReq('/api/member/status', {
+        headers: { Authorization: `Bearer ${env.bob.token}` },
+        cacheMode: 'write-only',
+      });
+      assert.equal(stDefault.data.lock.locked, true, `Default mode must lock Bob at +${deltaMs}ms`);
+      assert.equal(stWriteOnly.data.lock.locked, true, `write-only mode must lock Bob at +${deltaMs}ms`);
+    }
+
+    // Phase 2 (BUCKETS_CACHE_MODE='on'): cold read warms cache, subsequent read hits 0 base rows
+    env.d1.resetStats();
+    const p2Cold = await workerReq('/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+      cacheMode: 'on',
+    });
+    assert.equal(p2Cold.data.lock.locked, true);
+    assert.ok(env.d1.stats.bucketRowsReturned >= 2);
+    env.d1.resetStats();
+    const p2Warm = await workerReq('/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+      cacheMode: 'on',
+    });
+    assert.equal(p2Warm.data.lock.locked, true);
+    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Phase 2 BUCKETS_CACHE_MODE=on must hit 0-row warm cache');
+  } finally {
+    Date.now = origNow;
+    env.d1.close();
+  }
+});
+
+test('P1-03 cross-month regression: reset-less weekly pool spanning calendar month boundary locks identically in cached and uncached modes', async () => {
+  const jan4 = Date.UTC(2027, 0, 4, 12, 0, 0);
+  const env = await setupFamily(jan4);
+  try {
+    const dec26 = Date.UTC(2026, 11, 26, 14, 0, 0);
+    const jan2 = Date.UTC(2027, 0, 2, 12, 0, 0);
+    await env.db.run(
+      `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+       VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 60000000, 20000000, 0, 0, 40, 200.0, ?)`,
+      [env.bob.id, dec26, dec26 + 60_000],
+    );
+    await env.db.run(`UPDATE members SET last_account_status = 'match'`);
+    await env.db.run(
+      `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at)
+       VALUES ('gemini-weekly', 30, NULL, ?, 100, ?)`,
+      [jan2, dec26],
+    );
+    await env.db.run(
+      `INSERT INTO subscription_quotas (scope, member_id, plan_tier, gemini_weekly_pct, gemini_weekly_reset_at, gemini_weekly_observed_at, gemini_weekly_provider, gemini_weekly_verified, third_party_weekly_pct, third_party_weekly_observed_at, third_party_weekly_provider, third_party_weekly_verified, source, observed_at, updated_at)
+       VALUES ('master', ?, 'Google AI Ultra', 30, NULL, ?, 'agy-usage', 1, 100, ?, 'agy-usage', 1, 'agy-usage', ?, ?)`,
+      [env.owner.id, jan4, jan4, jan4, jan4],
+    );
+    for (const [m, dev] of [[env.owner, 'dev_owner'], [env.bob, 'dev_bob']]) {
+      await env.db.run(
+        `INSERT INTO member_devices (member_id, device_id, last_seen_at, first_seen_at) VALUES (?, ?, ?, ?)`,
+        [m.id, dev, jan4, dec26],
+      );
+      await env.db.run(
+        `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)`,
+        [m.id, dev, jan4],
+      );
+    }
+
+    // 1. Cached mode (first call widens & caches Dec 26..Jan 4, second call hits 0-row cache!)
+    const cachedStatus = await env.req(env.makeApp(), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(cachedStatus.status, 200);
+    assert.equal(cachedStatus.data.quotaUsedPct, 140);
+    assert.equal(cachedStatus.data.lock.locked, true, 'Cached /api/member/status must lock across month boundary');
+
+    env.d1.resetStats();
+    const cachedBoard = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
+    const cachedBob = cachedBoard.data.members.find((m) => m.id === env.bob.id);
+    assert.equal(cachedBob.quotaUsedPct, 140);
+    assert.equal(cachedBob.lock.locked, true, 'Cached /api/board?period=today must lock across month boundary');
+    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Widened cross-month cache must serve subsequent today board with 0 bucket reads');
+
+    const cachedSync = await env.req(env.makeApp(), '/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+      body: {
+        deviceId: 'dev_bob',
+        syncedAt: jan4,
+        usageThroughAt: jan4,
+        account: { emailHash: env.bob.hash },
+        buckets: [],
+      },
+    });
+    assert.equal(cachedSync.data.member.quotaUsedPct, 140);
+    assert.equal(cachedSync.data.member.lock.locked, true);
+
+    const cachedDetail = await env.req(env.makeApp(), `/api/board/member/${env.bob.id}?period=today`, {
+      headers: env.adminHeaders,
+    });
+    assert.equal(cachedDetail.status, 200);
+    assert.equal(cachedDetail.data.lock.locked, true, 'Cached member detail must lock across month boundary');
+
+    // 2. Uncached mode (Phase 1 write-only / Node SQLite) must produce the exact same lock state
+    const uncachedApp = createApp({
+      db: createD1Adapter(env.d1.createSecondaryIsolateBinding(), { readCache: false }),
+      adminKey: 'admin-key-test',
+      runtime: 'cloudflare-workers',
+      autoMigrate: false,
+      nowFn: () => jan4,
+    });
+    const uncachedStatus = await env.req(uncachedApp, '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(uncachedStatus.data.quotaUsedPct, 140);
+    assert.equal(uncachedStatus.data.lock.locked, true, 'Uncached mode must also lock across month boundary');
+    const uncachedDetail = await env.req(uncachedApp, `/api/board/member/${env.bob.id}?period=today`, {
+      headers: env.adminHeaders,
+    });
+    assert.equal(uncachedDetail.status, 200);
+    assert.equal(uncachedDetail.data.lock.locked, true, 'Uncached member detail must also lock across month boundary');
+  } finally {
+    env.d1.close();
+  }
+});
+
+test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full coverage, dual-pool drops & webhook stays <= 49 D1 calls', async () => {
+  const t = Date.UTC(2026, 11, 28, 10, 15, 0);
+  const env = await setupFamily(t);
+  const origNow = Date.now;
+  const origFetch = globalThis.fetch;
+  let clock = t;
+  Date.now = () => clock;
+  globalThis.fetch = async () => new Response('ok', { status: 200 });
+  try {
+    const addMember = async (name) => {
+      const email = name.toLowerCase() + '@example.test';
+      const r = await env.req(env.makeApp(), '/api/admin/members', {
+        method: 'POST',
+        headers: env.adminHeaders,
+        body: { name, role: 'member', email },
+      });
+      return { ...r.data.member, token: r.data.token, hash: await sha256Hex(email) };
+    };
+    const jim = await addMember('Jim');
+    const leo = await addMember('Leo');
+
+    const runScenario = async (webhookUrl) => {
+      await env.req(env.makeApp(), '/api/admin/settings', {
+        method: 'PATCH',
+        headers: env.adminHeaders,
+        body: {
+          syncIntervalSeconds: 60,
+          boardAccessMode: 'cli-only',
+          overQuotaAction: 'auto-lock',
+          webhookUrl,
+          webhookType: 'generic',
+        },
+      });
+      let d1Calls = 0;
+      const baseBinding = env.d1.createSecondaryIsolateBinding();
+      const wrap = (p) => ({
+        sql: p.sql,
+        bound: p.bound,
+        bind: (...a) => wrap(p.bind(...a)),
+        async first() { d1Calls += 1; return p.first(); },
+        async all() { d1Calls += 1; return p.all(); },
+        async run() { d1Calls += 1; return p.run(); },
+      });
+      const meteredBinding = {
+        prepare(sql) { return wrap(baseBinding.prepare(sql)); },
+        async batch(stmts) { d1Calls += 1; return baseBinding.batch(stmts); },
+      };
+      const localEnv = {
+        DB: meteredBinding,
+        BOARD_HOST: 'board.test',
+        AGY_FAMILY_ADMIN_KEY: 'admin-key-test',
+        BUCKETS_CACHE_MODE: 'on',
+        AGY_RATE: { limit: async () => ({ success: true }) },
+      };
+      const guarded = (r) => guardEntry.fetch(r, localEnv, {});
+      const otherApp = env.makeApp(env.d1.createSecondaryIsolateBinding());
+      const four = (weekly, short) => ({
+        emailHash: env.bob.hash,
+        planTier: 'Google AI Ultra',
+        observedAt: clock,
+        buckets: Object.fromEntries(
+          ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map((id) => [
+            id,
+            {
+              remainingFraction: id.endsWith('5h') ? short : weekly,
+              resetTime: new Date(clock + (id.endsWith('5h') ? 3 * HOUR_MS : 4 * DAY_MS)).toISOString(),
+            },
+          ]),
+        ),
+      });
+      const sync = (fn, m, extra = {}) =>
+        env.req(fn, '/api/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${m.token}` },
+          body: { deviceId: 'dev_' + m.name, syncedAt: clock, account: { emailHash: m.hash }, buckets: [], ...extra },
+        });
+
+      for (const m of [env.owner, jim, leo]) {
+        await sync(otherApp, m, {
+          incompleteSync: false,
+          lookbackDays: 30,
+          usageThroughAt: clock,
+          client: { kind: 'cli', version: '0.7.30' },
+          odometer: { dbFiles: 1, allTimeTokens: 0, allTimeSteps: 0 },
+        });
+      }
+      await sync(guarded, env.bob, {
+        incompleteSync: false,
+        lookbackDays: 30,
+        odometer: { dbFiles: 1, allTimeTokens: 0, allTimeSteps: 0 },
+        client: { kind: 'cli', version: '0.7.30' },
+        usageThroughAt: clock,
+        subscriptionQuota: four(0.9, 0.9),
+      });
+
+      // Advance 10m; other isolate mutates usage_buckets to force cross-isolate mismatch during pre-write lock check
+      clock += 600_000;
+      env.setClock(clock);
+      for (const m of [env.owner, jim, leo]) {
+        await sync(otherApp, m, {
+          incompleteSync: false,
+          lookbackDays: 30,
+          usageThroughAt: clock,
+          client: { kind: 'cli', version: '0.7.30' },
+          buckets:
+            m === env.owner
+              ? [{ hourMs: Math.floor(clock / HOUR_MS) * HOUR_MS - 10 * DAY_MS, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 100, steps: 1 }]
+              : [],
+        });
+      }
+
+      d1Calls = 0;
+      const curHour = Math.floor(clock / HOUR_MS) * HOUR_MS;
+      const backfill = await sync(guarded, env.bob, {
+        incompleteSync: false,
+        lookbackDays: 30,
+        odometer: { dbFiles: 1, allTimeTokens: 5_600_000, allTimeSteps: 1000 },
+        client: { kind: 'cli', version: '0.7.30' },
+        usageThroughAt: clock,
+        subscriptionQuota: four(0.13, 0),
+        buckets: Array.from({ length: 1000 }, (_, i) => ({
+          hourMs: curHour - Math.floor(i / 2) * HOUR_MS,
+          source: 'cli',
+          model: i % 2 ? 'Gemini 4 Neon' : 'Claude Opus 4.6',
+          inputTokens: 5000,
+          outputTokens: 600,
+          steps: 1,
+        })),
+      });
+      assert.equal(backfill.status, 200);
+      assert.equal(backfill.data.acceptedBuckets, 1000);
+      return d1Calls;
+    };
+
+    const callsNoWebhook = await runScenario('');
+    assert.ok(callsNoWebhook <= 49, `Expected <= 49 D1 calls without webhook, got ${callsNoWebhook}`);
+
+    // Fresh DB for webhook-enabled scenario so alert_log dedup doesn't mask webhook alerts
+    const envHook = await setupFamily(t);
+    try {
+      const addHookMember = async (name) => {
+        const email = name.toLowerCase() + '@example.test';
+        const r = await envHook.req(envHook.makeApp(), '/api/admin/members', {
+          method: 'POST',
+          headers: envHook.adminHeaders,
+          body: { name, role: 'member', email },
+        });
+        return { ...r.data.member, token: r.data.token, hash: await sha256Hex(email) };
+      };
+      const jim2 = await addHookMember('Jim');
+      const leo2 = await addHookMember('Leo');
+      clock = t;
+      envHook.setClock(clock);
+      await envHook.req(envHook.makeApp(), '/api/admin/settings', {
+        method: 'PATCH',
+        headers: envHook.adminHeaders,
+        body: {
+          syncIntervalSeconds: 60,
+          boardAccessMode: 'cli-only',
+          overQuotaAction: 'auto-lock',
+          webhookUrl: 'https://hook.test/alert',
+          webhookType: 'generic',
+        },
+      });
+      let d1Calls = 0;
+      const baseBinding = envHook.d1.createSecondaryIsolateBinding();
+      const wrap = (p) => ({
+        sql: p.sql,
+        bound: p.bound,
+        bind: (...a) => wrap(p.bind(...a)),
+        async first() { d1Calls += 1; return p.first(); },
+        async all() { d1Calls += 1; return p.all(); },
+        async run() { d1Calls += 1; return p.run(); },
+      });
+      const meteredBinding = {
+        prepare(sql) { return wrap(baseBinding.prepare(sql)); },
+        async batch(stmts) { d1Calls += 1; return baseBinding.batch(stmts); },
+      };
+      const localEnv = {
+        DB: meteredBinding,
+        BOARD_HOST: 'board.test',
+        AGY_FAMILY_ADMIN_KEY: 'admin-key-test',
+        BUCKETS_CACHE_MODE: 'on',
+        AGY_RATE: { limit: async () => ({ success: true }) },
+      };
+      const guarded = (r) => guardEntry.fetch(r, localEnv, {});
+      const otherApp = envHook.makeApp(envHook.d1.createSecondaryIsolateBinding());
+      const four = (weekly, short) => ({
+        emailHash: envHook.bob.hash,
+        planTier: 'Google AI Ultra',
+        observedAt: clock,
+        buckets: Object.fromEntries(
+          ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map((id) => [
+            id,
+            {
+              remainingFraction: id.endsWith('5h') ? short : weekly,
+              resetTime: new Date(clock + (id.endsWith('5h') ? 3 * HOUR_MS : 4 * DAY_MS)).toISOString(),
+            },
+          ]),
+        ),
+      });
+      const sync = (fn, m, extra = {}) =>
+        envHook.req(fn, '/api/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${m.token}` },
+          body: { deviceId: 'dev_' + m.name, syncedAt: clock, account: { emailHash: m.hash }, buckets: [], ...extra },
+        });
+      for (const m of [envHook.owner, jim2, leo2]) {
+        await sync(otherApp, m, {
+          incompleteSync: false,
+          lookbackDays: 30,
+          usageThroughAt: clock,
+          client: { kind: 'cli', version: '0.7.30' },
+          odometer: { dbFiles: 1, allTimeTokens: 0, allTimeSteps: 0 },
+        });
+      }
+      await sync(guarded, envHook.bob, {
+        incompleteSync: false,
+        lookbackDays: 30,
+        odometer: { dbFiles: 1, allTimeTokens: 0, allTimeSteps: 0 },
+        client: { kind: 'cli', version: '0.7.30' },
+        usageThroughAt: clock,
+        subscriptionQuota: four(0.9, 0.9),
+      });
+      clock += 600_000;
+      envHook.setClock(clock);
+      for (const m of [envHook.owner, jim2, leo2]) {
+        await sync(otherApp, m, {
+          incompleteSync: false,
+          lookbackDays: 30,
+          usageThroughAt: clock,
+          client: { kind: 'cli', version: '0.7.30' },
+          buckets:
+            m === envHook.owner
+              ? [{ hourMs: Math.floor(clock / HOUR_MS) * HOUR_MS - 10 * DAY_MS, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 100, steps: 1 }]
+              : [],
+        });
+      }
+      d1Calls = 0;
+      const curHour = Math.floor(clock / HOUR_MS) * HOUR_MS;
+      const backfill = await sync(guarded, envHook.bob, {
+        incompleteSync: false,
+        lookbackDays: 30,
+        odometer: { dbFiles: 1, allTimeTokens: 5_600_000, allTimeSteps: 1000 },
+        client: { kind: 'cli', version: '0.7.30' },
+        usageThroughAt: clock,
+        subscriptionQuota: four(0.13, 0),
+        buckets: Array.from({ length: 1000 }, (_, i) => ({
+          hourMs: curHour - Math.floor(i / 2) * HOUR_MS,
+          source: 'cli',
+          model: i % 2 ? 'Gemini 4 Neon' : 'Claude Opus 4.6',
+          inputTokens: 5000,
+          outputTokens: 600,
+          steps: 1,
+        })),
+      });
+      assert.equal(backfill.status, 200);
+      assert.equal(backfill.data.acceptedBuckets, 1000);
+      assert.ok(d1Calls <= 49, `Expected <= 49 D1 calls with webhook, got ${d1Calls}`);
+    } finally {
+      envHook.d1.close();
+    }
+  } finally {
+    Date.now = origNow;
+    globalThis.fetch = origFetch;
     env.d1.close();
   }
 });

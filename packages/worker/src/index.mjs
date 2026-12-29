@@ -30,16 +30,22 @@ import {
 // cheap schema_version lookup instead, and the first completed one flips the cache.
 const migratedBindings = new WeakSet();
 
-export function createD1Adapter(d1) {
+function isBucketsReadCacheEnabled(env = {}) {
+  const mode = String(env?.BUCKETS_CACHE_MODE || '').trim().toLowerCase();
+  return mode === 'on' || mode === 'true' || mode === '1' || mode === 'read-write';
+}
+
+export function createD1Adapter(d1, { readCache = true } = {}) {
   if (!d1 || typeof d1.prepare !== 'function') {
     throw new Error('Cloudflare D1 binding "DB" is missing. Check wrangler.jsonc.');
   }
   const bindStmt = (sql, params = []) => (params.length > 0 ? d1.prepare(sql).bind(...params) : d1.prepare(sql));
   const supportsAtomicBatch = typeof d1.batch === 'function';
+  const enableReadCache = supportsAtomicBatch && Boolean(readCache);
 
   const adapter = {
     d1Ref: d1,
-    atomicBucketsRev: supportsAtomicBatch,
+    atomicBucketsRev: enableReadCache,
     async all(sql, params = []) {
       const res = await bindStmt(sql, params).all();
       return Array.isArray(res?.results) ? res.results : [];
@@ -76,7 +82,7 @@ export function createD1Adapter(d1) {
         }
         const now = Date.now();
         const nextRev = makeBucketsRev(now);
-        const baseEntry = getWarmBucketsEntry(adapter);
+        const baseEntry = enableReadCache ? getWarmBucketsEntry(adapter) : null;
         const pureRange = baseEntry ? extractPureBucketInsertRange(statements) : null;
         try {
           if (baseEntry && pureRange) {
@@ -209,7 +215,7 @@ export default {
 
     let db;
     try {
-      db = createD1Adapter(env?.DB);
+      db = createD1Adapter(env?.DB, { readCache: isBucketsReadCacheEnabled(env) });
       await ensureMigratedOnce(env.DB, db);
     } catch (err) {
       console.error('[agy-family] init failed', err);
@@ -229,7 +235,7 @@ export default {
 
   async scheduled(_event, env, ctx) {
     try {
-      const db = createD1Adapter(env.DB);
+      const db = createD1Adapter(env.DB, { readCache: false });
       await ensureMigratedOnce(env.DB, db);
       const work = Promise.allSettled([
         checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
