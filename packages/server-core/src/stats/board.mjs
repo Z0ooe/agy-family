@@ -152,6 +152,7 @@ export async function buildBoardPayload(
     now = Date.now(),
     preloadedSettings = null,
     outRaw = null,
+    includeCycleHistory = true,
   } = {},
 ) {
   const settings = preloadedSettings || (await loadSettings(db, envDefaults));
@@ -226,7 +227,10 @@ export async function buildBoardPayload(
     comparisonLabelKey = 'prevRange';
   }
 
-  const queryStart = Math.min(win.startMs, trendStartMs, cycleInfo.cycleStartMs, prevStartMs, now - 8 * DAY_MS);
+  const queryStart =
+    includeCycleHistory === false && win.period === 'today'
+      ? Math.min(win.startMs, trendStartMs, prevStartMs, now - 8 * DAY_MS)
+      : Math.min(win.startMs, trendStartMs, cycleInfo.cycleStartMs, prevStartMs, now - 8 * DAY_MS);
   const queryEnd = Math.max(win.endMs, trendEndMs, prevEndMs, now + HOUR_MS);
   const integritySince = now - 7 * DAY_MS;
   const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);

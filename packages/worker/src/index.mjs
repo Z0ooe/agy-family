@@ -10,6 +10,7 @@ import {
   syncServerPricingCache,
 } from '../../server-core/src/index.mjs';
 import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
+import { bumpBoardCacheRev } from '../../server-core/src/stats/board-cache.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
 // burn DDL round-trips against D1 on every single HTTP request.
@@ -169,7 +170,7 @@ export default {
         checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
         syncServerPricingCache(db, { force: false }),
         pruneStaleRecords(db),
-      ]);
+      ]).finally(() => bumpBoardCacheRev(db, Date.now()));
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(work);
       } else {

@@ -63,8 +63,17 @@ import {
   normalizeSubscriptionQuotaPayload,
   reconcileFamilySubscriptionQuota,
   recordWeeklyPoolSnapshots,
+  resolveMemberCap,
   roundUsd,
 } from '../stats.mjs';
+import {
+  bumpBoardCacheRev,
+  computeBoardCacheExpiry,
+  envDefaultsSignature,
+  getCachedBoardEntry,
+  readBoardCacheRev,
+  setCachedBoardEntry,
+} from '../stats/board-cache.mjs';
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { coverageWrite } from '../device-activity.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
@@ -84,7 +93,7 @@ function significantUsage(deltas, pools = null) {
 
 // An hourly counter has no request start time. The pre-write board tells us
 // which pools are locked at receipt, not when the user started a turn.
-async function usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas }) {
+async function usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas, cacheEnabled = false, envSig = '' }) {
   const grace = 3 * 60_000;
   const mode = member.lock_until && Number(member.lock_until) <= now ? 'auto' : normalizeMemberLockMode(member.lock_mode);
   if (mode === 'unlocked') return null;
@@ -105,7 +114,26 @@ async function usageReceivedDuringLock({ db, member, settings, now, envDefaults,
       !lastSeen || now - lastSeen < grace) return null;
   const recent = deltas.filter(d => d.hourEnd > now - 2 * 3_600_000);
   if (!significantUsage(recent)) return null;
-  const board = await buildBoardPayload(db, { period: 'today', envDefaults, now, preloadedSettings: settings });
+  const needCycle = resolveMemberCap(member, 'cycle', settings) > 0;
+  let board = null;
+  if (cacheEnabled) {
+    const rev = await readBoardCacheRev(db);
+    if (rev !== null) {
+      const hit =
+        (!needCycle && getCachedBoardEntry(db, { key: `status:8d:${envSig}`, rev, now })) ||
+        getCachedBoardEntry(db, { key: `status:cycle:${envSig}`, rev, now });
+      if (hit?.board) board = hit.board;
+    }
+  }
+  if (!board) {
+    board = await buildBoardPayload(db, {
+      period: 'today',
+      envDefaults,
+      now,
+      preloadedSettings: settings,
+      includeCycleHistory: needCycle,
+    });
+  }
   const effective = board.members.find(m => m.id === member.id)?.lock;
   const lock = mode === 'locked' ? effective?.automaticLock : effective;
   if (!lock?.locked) return null;
@@ -150,8 +178,9 @@ function isSubscriptionQuotaRowNoOp(existingRow, scope, memberId, norm) {
   return true;
 }
 
-export async function handleSyncRoute({ request, path, now, ctx }) {
-  const { db, publicBaseUrl, envDefaults, fetchFn, auth } = ctx;
+export async function handleSyncRoute({ request, path, now, ctx, reqState = null }) {
+  const { db, publicBaseUrl, envDefaults, fetchFn, auth, cacheEnabled = false } = ctx;
+  const envSig = cacheEnabled ? envDefaultsSignature(envDefaults) : '';
 
   // Lightweight Member Lock & Quota Status Check (Bearer member token, used by IDE/App/CLI PreInvocation hook)
   if (request.method === 'GET' && path === '/api/member/status') {
@@ -178,15 +207,47 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
     await auth.clearAuthFailure('sync-auth', statusClientIp);
 
-    const settings = await loadSettings(db, envDefaults);
-    const statusRaw = {};
-    const todayBoard = await buildBoardPayload(db, {
-      period: 'today',
-      envDefaults,
-      now,
-      preloadedSettings: settings,
-      outRaw: statusRaw,
-    });
+    let settings = null;
+    let todayBoard = null;
+    let statusRaw = {};
+    const rev = cacheEnabled ? await readBoardCacheRev(db) : null;
+    if (cacheEnabled && rev !== null) {
+      const cycleHit = getCachedBoardEntry(db, { key: `status:cycle:${envSig}`, rev, now });
+      if (cycleHit?.board && cycleHit?.settings) {
+        settings = cycleHit.settings;
+        todayBoard = cycleHit.board;
+        statusRaw = cycleHit.raw || {};
+      } else {
+        const fastHit = getCachedBoardEntry(db, { key: `status:8d:${envSig}`, rev, now });
+        if (fastHit?.board && fastHit?.settings && resolveMemberCap(member, 'cycle', fastHit.settings) <= 0) {
+          settings = fastHit.settings;
+          todayBoard = fastHit.board;
+          statusRaw = fastHit.raw || {};
+        }
+      }
+    }
+    if (!todayBoard) {
+      settings = settings || (await loadSettings(db, envDefaults));
+      const needCycle = resolveMemberCap(member, 'cycle', settings) > 0;
+      statusRaw = {};
+      todayBoard = await buildBoardPayload(db, {
+        period: 'today',
+        envDefaults,
+        now,
+        preloadedSettings: settings,
+        outRaw: statusRaw,
+        includeCycleHistory: needCycle,
+      });
+      if (cacheEnabled && rev !== null) {
+        setCachedBoardEntry(db, {
+          key: `status:${needCycle ? 'cycle' : '8d'}:${envSig}`,
+          rev,
+          now,
+          expiresAt: computeBoardCacheExpiry({ now, settings, board: todayBoard, maxTtlMs: 300_000 }),
+          data: { settings, board: todayBoard, raw: statusRaw },
+        });
+      }
+    }
     const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
     const capSnap =
       statusRaw.capsByMemberId?.get(member.id) ||
@@ -1150,7 +1211,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     // Keep the event key for existing integrations. Receiving usage during a
     // lock does not prove a bypass: it can be a backfill or a turn in flight.
     const lockUsage = accountStatus !== 'mismatch' && usageDeltas.length
-      ? await usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas: usageDeltas }) : null;
+      ? await usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas: usageDeltas, cacheEnabled, envSig }) : null;
     let lockUsageSummary = '';
     if (lockUsage) {
       const recent = await db.get(
@@ -1291,6 +1352,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
 
+    const needCycle = resolveMemberCap(member, 'cycle', settings) > 0;
+    let postSyncRev = cacheEnabled ? await bumpBoardCacheRev(db, now) : null;
+    if (reqState && postSyncRev !== null) reqState.revBumped = true;
+
     const todayRaw = {};
     let todayBoard = await buildBoardPayload(db, {
       period: 'today',
@@ -1298,6 +1363,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       now,
       preloadedSettings: settings,
       outRaw: todayRaw,
+      includeCycleHistory: needCycle,
     });
     const isSubQuotaMode = todayBoard.summary.quotaMode === 'subscription';
     let flaggedQuotaPools = null;
@@ -1317,12 +1383,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       // before evaluating client lock state and threshold webhooks so the triggering sync cannot falsely
       // auto-lock or alert synced members on stale pre-snapshot data (#30).
       if (flaggedQuotaPools && flaggedQuotaPools.size > 0) {
+        if (cacheEnabled) {
+          postSyncRev = await bumpBoardCacheRev(db, now);
+          if (reqState && postSyncRev !== null) reqState.revBumped = true;
+        }
         todayBoard = await buildBoardPayload(db, {
           period: 'today',
           envDefaults,
           now,
           preloadedSettings: settings,
           outRaw: todayRaw,
+          includeCycleHistory: needCycle,
         });
       }
     }
@@ -1346,6 +1417,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
             (Number(p.unattributedPct) > 0 || Boolean(p.unattributedSuspected)),
         );
       });
+    let weeklySnapRes = null;
     if (
       isSubQuotaMode &&
       (masterQuotaUpdated ||
@@ -1353,7 +1425,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         crossedUnattributedCoverage ||
         usageDeltas.length > 0)
     ) {
-      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
+      weeklySnapRes = await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }
     const capSnap =
       todayRaw.capsByMemberId?.get(member.id) ||
@@ -1452,6 +1524,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       ? usageThroughAt !== null
       : body.incompleteSync === false;
     const version = safeVersion(clientVersion);
+    let wroteDeviceVersionState = false;
     if (
       version &&
       observation &&
@@ -1478,6 +1551,21 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
             AND excluded.success_at >= COALESCE(success_at,0)`,
           [member.id, deviceId, version, now, observation.block_revision ?? 0],
         );
+        wroteDeviceVersionState = true;
+      }
+    }
+    if (cacheEnabled) {
+      if (coveredWatermarkUpdated || (weeklySnapRes?.sealed || 0) > 0 || wroteDeviceVersionState) {
+        const postWriteRev = await bumpBoardCacheRev(db, now);
+        if (reqState && postWriteRev !== null) reqState.revBumped = true;
+      } else if (postSyncRev !== null) {
+        setCachedBoardEntry(db, {
+          key: `status:${needCycle ? 'cycle' : '8d'}:${envSig}`,
+          rev: postSyncRev,
+          now,
+          expiresAt: computeBoardCacheExpiry({ now, settings, board: todayBoard, maxTtlMs: 300_000 }),
+          data: { settings, board: todayBoard, raw: todayRaw },
+        });
       }
     }
     // Legacy v0.6.43–v0.7.2 clients refused to confirm `integrityBlocked` buckets in `pending-buckets.json`,
