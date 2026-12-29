@@ -674,12 +674,35 @@ export async function pruneStaleRecords(
 // Only a missing settings table (brand-new database) falls through to full migration;
 // transient DB outages rethrow immediately so callers fail fast with 503 instead of
 // amplifying into concurrent DDL write storms.
+const PRIOR_SCHEMA_VERSION_BEFORE_TRIGGERS = '2026-12-28.2';
+
 export async function ensureSchemaVersioned(db) {
+  let currentVersion = null;
   try {
     const row = await db.get('SELECT value FROM settings WHERE key = ?', [SCHEMA_VERSION_SETTING_KEY]);
     if (row && String(row.value) === SCHEMA_VERSION) return false;
+    currentVersion = row ? String(row.value) : null;
   } catch (err) {
     if (!isNoSuchTableError(err)) throw err;
+  }
+  // Fast incremental upgrade path for 2026-12-28.2 -> 2026-12-29.1 (the sole schema delta
+  // is the 3 idempotent usage_buckets_rev triggers). Also covers the transition window where
+  // a legacy cold isolate resets schema_version back to 2026-12-28.2 after migration 0028.
+  if (currentVersion === PRIOR_SCHEMA_VERSION_BEFORE_TRIGGERS) {
+    const fastStmts = [
+      ...USAGE_BUCKETS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
+      {
+        sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        params: [SCHEMA_VERSION_SETTING_KEY, SCHEMA_VERSION, Date.now()],
+      },
+    ];
+    if (typeof db.batch === 'function') {
+      await db.batch(fastStmts);
+    } else {
+      for (const s of fastStmts) await db.run(s.sql, s.params);
+    }
+    return true;
   }
   await ensureSchema(db);
   await db.run(

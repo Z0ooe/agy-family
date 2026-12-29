@@ -1389,6 +1389,56 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
       assert.equal(backfill.status, 200);
       assert.equal(backfill.data.acceptedBuckets, 1000);
       assert.ok(d1Calls <= 49, `Expected <= 49 D1 calls with webhook, got ${d1Calls}`);
+
+      // Also verify cold-start after a legacy isolate overwrote schema_version back to 2026-12-28.2:
+      // fresh Worker isolate must take the 1-batch trigger fast-path and still stay <= 49 D1 calls!
+      envHook.d1.raw.exec("UPDATE settings SET value = '2026-12-28.2' WHERE key = 'schema_version'");
+      let coldCalls = 0;
+      const coldBase = envHook.d1.createSecondaryIsolateBinding();
+      const wrapCold = (p) => ({
+        sql: p.sql,
+        bound: p.bound,
+        bind: (...a) => wrapCold(p.bind(...a)),
+        async first() { coldCalls += 1; return p.first(); },
+        async all() { coldCalls += 1; return p.all(); },
+        async run() { coldCalls += 1; return p.run(); },
+      });
+      const coldMeter = {
+        prepare(sql) { return wrapCold(coldBase.prepare(sql)); },
+        async batch(stmts) { coldCalls += 1; return coldBase.batch(stmts); },
+      };
+      const coldEnv = {
+        DB: coldMeter,
+        BOARD_HOST: 'board.test',
+        AGY_FAMILY_ADMIN_KEY: 'admin-key-test',
+        AGY_RATE: { limit: async () => ({ success: true }) },
+      };
+      const coldGuarded = (r) => guardEntry.fetch(r, coldEnv, {});
+      clock += 60_000;
+      envHook.setClock(clock);
+      const coldBackfill = await sync(coldGuarded, envHook.bob, {
+        incompleteSync: false,
+        lookbackDays: 30,
+        odometer: { dbFiles: 1, allTimeTokens: 5_700_000, allTimeSteps: 1001 },
+        client: { kind: 'cli', version: '0.7.30' },
+        usageThroughAt: clock,
+        subscriptionQuota: four(0.12, 0),
+        buckets: Array.from({ length: 1000 }, (_, i) => ({
+          hourMs: curHour - Math.floor(i / 2) * HOUR_MS,
+          source: 'cli',
+          model: i % 2 ? 'Gemini 4 Neon' : 'Claude Opus 4.6',
+          inputTokens: 5100,
+          outputTokens: 600,
+          steps: 1,
+        })),
+      });
+      assert.equal(coldBackfill.status, 200);
+      assert.equal(coldBackfill.data.acceptedBuckets, 1000);
+      assert.ok(coldCalls <= 49, `Expected <= 49 D1 calls on cold-start after legacy schema_version reset, got ${coldCalls}`);
+      assert.equal(
+        envHook.d1.raw.prepare("SELECT value FROM settings WHERE key = 'schema_version'").get().value,
+        '2026-12-29.1',
+      );
     } finally {
       envHook.d1.close();
     }
