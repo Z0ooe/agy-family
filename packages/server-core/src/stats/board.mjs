@@ -865,6 +865,7 @@ export async function buildBoardPayload(
     settings,
     cycleInfo,
     creditSnapshotRows,
+    { preloadedBuckets: buckets, preloadedBucketsRange: { startMs: queryStart, endMs: queryEnd } },
   );
 
   if (outRaw && typeof outRaw === 'object') {

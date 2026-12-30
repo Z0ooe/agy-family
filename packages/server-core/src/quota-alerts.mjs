@@ -5,7 +5,7 @@ import { quotaCheckpointColumn, usageAfterFloor, weeklyUsageFloor } from './quot
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { randomId } from './crypto.mjs';
-import { runBatchedWrites } from './http-utils.mjs';
+import { runBatchedWrites, runBatchRead } from './http-utils.mjs';
 import { PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL } from './schema.mjs';
 import {
   evaluateSoloRateSamples,
@@ -235,6 +235,9 @@ export async function reportQuotaChange({
       (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
   );
   const alertedPools = new Set();
+  const pendingEventWrites = [];
+  const pendingDropSnapWrites = [];
+  const pendingAlerts = [];
   for (const w of unattributed) {
     const poolKey = w.pool.startsWith('gemini') ? 'gemini' : 'thirdParty';
     const previous = prevMasterQuota?.[poolKey];
@@ -245,32 +248,48 @@ export async function reportQuotaChange({
     const summary = `家庭待核对 · ${label}从 ${w.previousPct}% 降至 ${w.remainingPct}%（减少 ${w.dropPct} 个百分点）。${reason}。`;
     const device = `pool:${w.pool}`;
     const id = `pending:${w.pool}:${w.observedAt}`;
-    await db.run(`INSERT OR IGNORE INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at)
-                  VALUES (?, '__family__', '共享订阅池', ?, 'quota.unattributed', 'info', ?, ?)`, [id, device, summary, now]);
+    pendingEventWrites.push({
+      sql: `INSERT OR IGNORE INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at)
+            VALUES (?, '__family__', '共享订阅池', ?, 'quota.unattributed', 'info', ?, ?)`,
+      params: [id, device, summary, now],
+    });
     // Persist verified zero-usage weekly drops so computeSubscriptionQuotaAllocation can isolate
     // unattributed consumption instead of dumping it onto honest reporting members (#29).
     if (w.pool.endsWith('weekly') && w.reason === 'no-matching-usage') {
-      try {
-        const winStart = Number(w.previousAt) || Number(w.evidenceStart) || Number(w.cycleStartMs) || Math.max(0, w.observedAt - 3_600_000);
-        const snapId = `unattr:${poolKey}:${winStart}:${w.observedAt}`;
-        const memberStates = (board.members || []).map((m) => ({
-          id: m.id,
-          name: m.name,
-          state: m.accountStatus === 'mismatch' ? 'mismatch' : m.online ? 'ghost' : 'offline',
-          usd: 0,
-        }));
-        await db.run(
-          `INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at)
-           VALUES (?, ?, 'unattributed', ?, ?, 0, ?, ?)`,
-          [snapId, poolKey, Math.round(Number(w.dropPct) * 10) / 10, Math.round(Number(w.remainingPct) * 10) / 10, JSON.stringify(memberStates), w.observedAt],
-        );
-      } catch {
-        // Ignore if quota_drop_snapshots is unavailable on a pre-0012 DB.
-      }
+      const winStart = Number(w.previousAt) || Number(w.evidenceStart) || Number(w.cycleStartMs) || Math.max(0, w.observedAt - 3_600_000);
+      const snapId = `unattr:${poolKey}:${winStart}:${w.observedAt}`;
+      const memberStates = (board.members || []).map((m) => ({
+        id: m.id,
+        name: m.name,
+        state: m.accountStatus === 'mismatch' ? 'mismatch' : m.online ? 'ghost' : 'offline',
+        usd: 0,
+      }));
+      pendingDropSnapWrites.push({
+        sql: `INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at)
+              VALUES (?, ?, 'unattributed', ?, ?, 0, ?, ?)`,
+        params: [snapId, poolKey, Math.round(Number(w.dropPct) * 10) / 10, Math.round(Number(w.remainingPct) * 10) / 10, JSON.stringify(memberStates), w.observedAt],
+      });
     }
-    await sendDedupedAlert({ db, alertKey: `quota:pending:${w.pool}:${w.resetAt || w.observedAt}:${Math.floor(w.remainingPct / 10)}`,
-      kind: 'quota.unattributed', title: `[${settings.boardTitle}] 家庭额度待核对`, message: summary, settings,
-      payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct }, now, fetchFn });
+    pendingAlerts.push({
+      alertKey: `quota:pending:${w.pool}:${w.resetAt || w.observedAt}:${Math.floor(w.remainingPct / 10)}`,
+      kind: 'quota.unattributed',
+      title: `[${settings.boardTitle}] 家庭额度待核对`,
+      message: summary,
+      payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct },
+    });
+  }
+  if (pendingEventWrites.length > 0) {
+    await runBatchedWrites(db, pendingEventWrites);
+  }
+  if (pendingDropSnapWrites.length > 0) {
+    try {
+      await runBatchedWrites(db, pendingDropSnapWrites);
+    } catch (err) {
+      if (!/no such table/i.test(String(err?.message || err || ''))) throw err;
+    }
+  }
+  if (pendingAlerts.length > 0) {
+    await sendDedupedAlertsBatch(db, pendingAlerts, { settings, now, fetchFn });
   }
   const cycleFloorByPool = {
     gemini: Number(board?.summary?.subscriptionPools?.gemini?.cycleFloorAt) || 0,
@@ -709,19 +728,12 @@ export async function maybeDetectUnattributedQuotaDrop({
       }
     }
 
-    for (const ds of directSuspects.slice(0, 2)) {
-      const recentMemberEv = await db.get(
-        `SELECT id FROM integrity_events WHERE member_id = ? AND kind = 'ghost.online' AND detected_at >= ? LIMIT 1`,
-        [ds.member.id, now - 6 * 3_600_000],
-      );
-      if (!recentMemberEv) {
-        const mSummary = `${ds.member.name} ${ds.reason}，同期共享${poolLabelZh}${dropDesc}且全组上报不足以覆盖。请确认该成员是否关闭了同步、切换了账号或使用了未安装 agy-family 的设备。`;
-        await db.run(
-          'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [randomId('int'), ds.member.id, ds.member.name, `pool:${poolKey}`, 'ghost.online', 'warn', mSummary.slice(0, 400), now],
-        );
-      }
-    }
+    const suspectEntries = directSuspects.slice(0, 2).map((ds) => ({
+      memberId: ds.member.id,
+      memberName: ds.member.name,
+      poolKey,
+      summary: `${ds.member.name} ${ds.reason}，同期共享${poolLabelZh}${dropDesc}且全组上报不足以覆盖。请确认该成员是否关闭了同步、切换了账号或使用了未安装 agy-family 的设备。`,
+    }));
 
     const memberStates = [
       ...mismatchSuspects.map((m) => ({ id: m.id, name: m.name, state: 'mismatch', usd: 0 })),
@@ -732,6 +744,7 @@ export async function maybeDetectUnattributedQuotaDrop({
 
     return {
       suspectNote,
+      suspectEntries,
       offlineNames: offlineSuspects.map((m) => m.name),
       mismatchNames: mismatchSuspects.map((m) => m.name),
       ghostOnlineNames: ghostOnlineSuspects.map((m) => m.name),
@@ -741,40 +754,12 @@ export async function maybeDetectUnattributedQuotaDrop({
     };
   };
 
-  const recordDropSnapshot = async ({ id = null, poolKey, mode, dropPct, remainingPct, reportedUsd, memberStates, detectedAt = now }) => {
-    try {
-      const snapAt = Number(detectedAt) > 0 ? Number(detectedAt) : now;
-      const dedupMs = mode === 'cycle' ? 6 * 3_600_000 : 30 * 60_000;
-      const recentSnap = await db.get(
-        'SELECT id FROM quota_drop_snapshots WHERE pool = ? AND mode = ? AND detected_at >= ? LIMIT 1',
-        [poolKey, mode, Math.min(now, snapAt) - dedupMs],
-      );
-      if (recentSnap) return;
-      await runBatchedWrites(db, [
-        {
-          sql: 'INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          params: [
-            id || randomId('drop'),
-            poolKey,
-            mode,
-            Math.round(Number(dropPct || 0) * 10) / 10,
-            Math.round(Number(remainingPct || 0) * 10) / 10,
-            roundUsd(reportedUsd || 0),
-            JSON.stringify(memberStates || []),
-            snapAt,
-          ],
-        },
-        {
-          sql: PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL,
-          params: [now - 90 * DAY_MS, now - 90 * DAY_MS],
-        },
-      ]);
-    } catch {
-      // Ignore if migration 0012 has not yet been applied on an older DB.
-    }
-  };
-
   const flaggedPools = new Set();
+  const pendingSuspects = [];
+  const pendingDropSnaps = [];
+  const pendingFamilyEvents = [];
+  const pendingUnattrAlerts = [];
+
   for (const p of pools) {
     if (unlimitedPools.has(p.key)) continue;
     if (skipPools && skipPools.has(p.key)) continue;
@@ -850,7 +835,8 @@ export async function maybeDetectUnattributedQuotaDrop({
             summaryMode: 'acute',
             dropDesc: `从 ${prevPct}% 骤降至 ${nextPct}%（-${dropPct}%）`,
           });
-          await recordDropSnapshot({
+          pendingSuspects.push(...attr.suspectEntries);
+          pendingDropSnaps.push({
             id: `acute:${p.key}:${windowStart}:${nextPoolObs}`,
             poolKey: p.key,
             mode: 'acute',
@@ -859,31 +845,26 @@ export async function maybeDetectUnattributedQuotaDrop({
             reportedUsd: poolWindowUsd,
             memberStates: attr.memberStates,
             detectedAt: nextPoolObs,
+            dedupMs: 30 * 60_000,
           });
           const poolDeviceId = `pool:${p.key}`;
-          const recentEv = await db.get(
-            `SELECT id FROM integrity_events WHERE member_id = '__family__' AND device_id = ? AND kind = 'quota.unattributed' AND detected_at >= ? LIMIT 1`,
-            [poolDeviceId, now - 60 * 60_000],
-          );
           const repDesc =
             poolWindowUsd > 0
               ? `但同期该模型池全组仅上报 $${poolWindowUsd.toFixed(2)}`
               : '但同期未收到该模型池的新增用量记录';
           const summary = `共享${p.labelZh}从 ${prevPct}% 骤降至 ${nextPct}%（减少了 ${dropPct}%），${repDesc}${attr.suspectNote}。可能原因：有成员未开同步、切错账号或在未装同步端的设备上消耗了额度。`;
-          if (!recentEv) {
-            await db.run(
-              'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-              [randomId('int'), '__family__', '共享订阅池', poolDeviceId, 'quota.unattributed', dropPct >= 20 ? 'high' : 'warn', summary.slice(0, 400), now],
-            );
-          }
+          pendingFamilyEvents.push({
+            poolDeviceId,
+            dedupSince: now - 60 * 60_000,
+            severity: dropPct >= 20 ? 'high' : 'warn',
+            summary: summary.slice(0, 400),
+          });
           const bucketBand = Math.floor(nextPct / 10);
-          await sendDedupedAlert({
-            db,
+          pendingUnattrAlerts.push({
             alertKey: `quota:unattributed:${p.key}:${resetKey}:${bucketBand}`,
             kind: 'quota.unattributed',
             title: `[${settings.boardTitle}] 检测到未归因订阅额度消耗`,
             message: summary,
-            settings,
             payload: {
               pool: p.key,
               prevPct,
@@ -894,8 +875,6 @@ export async function maybeDetectUnattributedQuotaDrop({
               mismatchMembers: attr.mismatchNames,
               ghostOnlineMembers: attr.ghostOnlineNames,
             },
-            now,
-            fetchFn,
           });
         }
       }
@@ -949,10 +928,6 @@ export async function maybeDetectUnattributedQuotaDrop({
         if (cyclePoolUsd < minCycleUsd) {
           flaggedPools.add(p.key);
           const poolDeviceId = `pool:${p.key}:cycle`;
-          const recentEv = await db.get(
-            `SELECT id FROM integrity_events WHERE member_id = '__family__' AND device_id = ? AND kind = 'quota.unattributed' AND detected_at >= ? LIMIT 1`,
-            [poolDeviceId, now - 6 * 3_600_000],
-          );
           const attr = await recordSuspectAttribution({
             poolKey: p.key,
             poolLabelZh: p.labelZh,
@@ -962,29 +937,31 @@ export async function maybeDetectUnattributedQuotaDrop({
             summaryMode: 'cycle',
             dropDesc: `本轮累计已消耗 ${consumedPct}%（仅剩 ${nextPct}%）`,
           });
-          await recordDropSnapshot({
+          pendingSuspects.push(...attr.suspectEntries);
+          pendingDropSnaps.push({
+            id: null,
             poolKey: p.key,
             mode: 'cycle',
             dropPct: consumedPct,
             remainingPct: nextPct,
             reportedUsd: cyclePoolUsd,
             memberStates: attr.memberStates,
+            detectedAt: now,
+            dedupMs: 6 * 3_600_000,
           });
           const summary = `本轮共享${p.labelZh}已累计消耗 ${consumedPct}%（剩余 ${nextPct}%），但本周期全组该模型池累计仅上报 $${cyclePoolUsd.toFixed(2)}${attr.suspectNote}。疑似存在持续未上报或缩水上报的消耗。`;
-          if (!recentEv) {
-            await db.run(
-              'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-              [randomId('int'), '__family__', '共享订阅池', poolDeviceId, 'quota.unattributed', consumedPct >= 40 ? 'high' : 'warn', summary.slice(0, 400), now],
-            );
-          }
+          pendingFamilyEvents.push({
+            poolDeviceId,
+            dedupSince: now - 6 * 3_600_000,
+            severity: consumedPct >= 40 ? 'high' : 'warn',
+            summary: summary.slice(0, 400),
+          });
           const band = Math.floor(consumedPct / 20);
-          await sendDedupedAlert({
-            db,
+          pendingUnattrAlerts.push({
             alertKey: `quota:unattributed-cycle:${p.key}:${nextResetAt}:${band}`,
             kind: 'quota.unattributed',
             title: `[${settings.boardTitle}] 本轮共享额度存在持续未归因缺口`,
             message: summary,
-            settings,
             payload: {
               pool: p.key,
               consumedPct,
@@ -994,12 +971,99 @@ export async function maybeDetectUnattributedQuotaDrop({
               mismatchMembers: attr.mismatchNames,
               ghostOnlineMembers: attr.ghostOnlineNames,
             },
-            now,
-            fetchFn,
           });
         }
       }
     }
+  }
+
+  // Batch all dedup lookups across suspects, drop snapshots, and family integrity events into 1 D1 call.
+  const uniqueSuspectMemberIds = [...new Set(pendingSuspects.map((s) => s.memberId))];
+  const dedupReadStmts = [
+    ...uniqueSuspectMemberIds.map((memberId) => ({
+      sql: `SELECT id FROM integrity_events WHERE member_id = ? AND kind = 'ghost.online' AND detected_at >= ? LIMIT 1`,
+      params: [memberId, now - 6 * 3_600_000],
+      optional: true,
+    })),
+    ...pendingDropSnaps.map((ds) => {
+      const snapAt = Number(ds.detectedAt) > 0 ? Number(ds.detectedAt) : now;
+      return {
+        sql: 'SELECT id FROM quota_drop_snapshots WHERE pool = ? AND mode = ? AND detected_at >= ? LIMIT 1',
+        params: [ds.poolKey, ds.mode, Math.min(now, snapAt) - ds.dedupMs],
+        optional: true,
+      };
+    }),
+    ...pendingFamilyEvents.map((fe) => ({
+      sql: `SELECT id FROM integrity_events WHERE member_id = '__family__' AND device_id = ? AND kind = 'quota.unattributed' AND detected_at >= ? LIMIT 1`,
+      params: [fe.poolDeviceId, fe.dedupSince],
+      optional: true,
+    })),
+  ];
+
+  if (dedupReadStmts.length > 0) {
+    const dedupResults = await runBatchRead(db, dedupReadStmts);
+    let rIdx = 0;
+    const seenSuspectMemberIds = new Set();
+    for (const memberId of uniqueSuspectMemberIds) {
+      if ((dedupResults[rIdx++] || []).length > 0) seenSuspectMemberIds.add(memberId);
+    }
+    const integrityWriteStmts = [];
+    for (const s of pendingSuspects) {
+      if (seenSuspectMemberIds.has(s.memberId)) continue;
+      seenSuspectMemberIds.add(s.memberId);
+      integrityWriteStmts.push({
+        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        params: [randomId('int'), s.memberId, s.memberName, `pool:${s.poolKey}`, 'ghost.online', 'warn', s.summary.slice(0, 400), now],
+      });
+    }
+    const dropSnapWriteStmts = [];
+    for (const ds of pendingDropSnaps) {
+      const hasRecent = (dedupResults[rIdx++] || []).length > 0;
+      if (hasRecent) continue;
+      const snapAt = Number(ds.detectedAt) > 0 ? Number(ds.detectedAt) : now;
+      dropSnapWriteStmts.push({
+        sql: 'INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        params: [
+          ds.id || randomId('drop'),
+          ds.poolKey,
+          ds.mode,
+          Math.round(Number(ds.dropPct || 0) * 10) / 10,
+          Math.round(Number(ds.remainingPct || 0) * 10) / 10,
+          roundUsd(ds.reportedUsd || 0),
+          JSON.stringify(ds.memberStates || []),
+          snapAt,
+        ],
+      });
+    }
+    for (const fe of pendingFamilyEvents) {
+      const hasRecent = (dedupResults[rIdx++] || []).length > 0;
+      if (hasRecent) continue;
+      integrityWriteStmts.push({
+        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        params: [randomId('int'), '__family__', '共享订阅池', fe.poolDeviceId, 'quota.unattributed', fe.severity, fe.summary, now],
+      });
+    }
+    if (dropSnapWriteStmts.length > 0) {
+      dropSnapWriteStmts.push({
+        sql: PRUNE_PROTECTED_DROP_SNAPSHOTS_SQL,
+        params: [now - 90 * DAY_MS, now - 90 * DAY_MS],
+      });
+      try {
+        await runBatchedWrites(db, [...integrityWriteStmts, ...dropSnapWriteStmts]);
+      } catch (err) {
+        if (!/no such table/i.test(String(err?.message || err || ''))) throw err;
+        // Pre-0012 DB lacking quota_drop_snapshots: still persist integrity events cleanly.
+        if (integrityWriteStmts.length > 0) {
+          await runBatchedWrites(db, integrityWriteStmts);
+        }
+      }
+    } else if (integrityWriteStmts.length > 0) {
+      await runBatchedWrites(db, integrityWriteStmts);
+    }
+  }
+
+  if (pendingUnattrAlerts.length > 0) {
+    await sendDedupedAlertsBatch(db, pendingUnattrAlerts, { settings, now, fetchFn });
   }
   return flaggedPools;
 }

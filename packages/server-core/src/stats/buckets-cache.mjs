@@ -28,12 +28,19 @@ import {
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { HOUR_MS } from './pricing-format.mjs';
 
+const DAY_MS = 24 * HOUR_MS;
 const MAX_DELTA_CHANGES = 64;
 const SNAPSHOT_REFRESH_DELTA_REVS = 24;
 const SNAPSHOT_CHUNK_CHARS = 48_000;
 const SNAPSHOT_MAX_CHUNKS = 20;
 const SNAPSHOT_OUTWARD_FUTURE_HOURS = 26;
+const MAX_SNAPSHOT_LOOKBACK_DAYS = 35;
+const MAX_SNAPSHOT_FUTURE_HOURS = 48;
 const TRIGGER_VERIFY_TTL_MS = 60 * 60 * 1000;
+
+function computeHotFloorMs(now) {
+  return Math.floor((now - MAX_SNAPSHOT_LOOKBACK_DAYS * DAY_MS) / HOUR_MS) * HOUR_MS;
+}
 
 export const FULL_BUCKETS_SELECT_SQL =
   'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, quota_checkpoints FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?';
@@ -109,6 +116,7 @@ function getState(db, create = false) {
       settingsTriggersVerifiedAt: 0,
       lastKnownSnapshotRev: -1,
       lastSnapshotWindow: null,
+      corruptSnapshotDetected: false,
       snapshotWriteInFlight: false,
       forceFullNext: false,
       settingsEntry: null,
@@ -192,6 +200,7 @@ export function clearBucketsCache(db) {
   state.settingsTriggersVerifiedAt = 0;
   state.lastKnownSnapshotRev = -1;
   state.lastSnapshotWindow = null;
+  state.corruptSnapshotDetected = false;
   state.forceFullNext = false;
   state.settingsEntry = null;
 }
@@ -248,14 +257,24 @@ function filterByRange(rows, queryStart, queryEnd) {
   return out;
 }
 
-function computeOutwardWindow(queryStart, queryEnd, prevEntry = null) {
-  let fetchStart = Math.floor(queryStart / HOUR_MS) * HOUR_MS;
+function computeOutwardWindow(queryStart, queryEnd, prevEntry = null, now = Date.now()) {
+  const hotFloorMs = computeHotFloorMs(now);
+  const maxFutureEnd = (Math.floor(now / HOUR_MS) + MAX_SNAPSHOT_FUTURE_HOURS) * HOUR_MS;
+  let fetchStart = Math.max(hotFloorMs, Math.floor(queryStart / HOUR_MS) * HOUR_MS);
   let fetchEnd = (Math.floor(queryEnd / HOUR_MS) + SNAPSHOT_OUTWARD_FUTURE_HOURS) * HOUR_MS;
   if (prevEntry) {
-    if (Number.isFinite(prevEntry.fetchStart) && prevEntry.fetchStart < fetchStart) {
+    if (
+      Number.isFinite(prevEntry.fetchStart) &&
+      prevEntry.fetchStart >= hotFloorMs &&
+      prevEntry.fetchStart < fetchStart
+    ) {
       fetchStart = prevEntry.fetchStart;
     }
-    if (Number.isFinite(prevEntry.fetchEnd) && prevEntry.fetchEnd > fetchEnd) {
+    if (
+      Number.isFinite(prevEntry.fetchEnd) &&
+      prevEntry.fetchEnd <= maxFutureEnd &&
+      prevEntry.fetchEnd > fetchEnd
+    ) {
       fetchEnd = prevEntry.fetchEnd;
     }
   }
@@ -377,9 +396,11 @@ function unpackRowsCompact(jsonStr) {
   return out;
 }
 
-export async function encodeBucketsSnapshot(rows) {
+// Default to compact string-interned `json-v1` (<1 ms CPU on Cloudflare Workers Free Tier's
+// 10 ms CPU cap, only 2-5 rows_read on cold start) while keeping `gzip-v1` decode compatibility.
+export async function encodeBucketsSnapshot(rows, { compress = false } = {}) {
   const compact = packRowsCompact(rows);
-  if (typeof CompressionStream === 'function' && typeof btoa === 'function') {
+  if (compress && typeof CompressionStream === 'function' && typeof btoa === 'function') {
     const gz = await gzipUtf8(compact);
     return { encoding: 'gzip-v1', payload: bytesToBase64(gz) };
   }
@@ -441,7 +462,7 @@ function randomSnapshotId(rev, now) {
   return `snap_${rev}_${now}_${rand}`;
 }
 
-async function persistBucketsSnapshot(db, entry, now) {
+async function persistBucketsSnapshot(db, entry, now, { forceReplace = false } = {}) {
   const state = getState(db, false);
   if (!state || state.snapshotWriteInFlight || typeof db.batch !== 'function') return false;
   state.snapshotWriteInFlight = true;
@@ -450,17 +471,24 @@ async function persistBucketsSnapshot(db, entry, now) {
     const totalChunks = Math.max(1, Math.ceil(payload.length / SNAPSHOT_CHUNK_CHARS));
     if (totalChunks > SNAPSHOT_MAX_CHUNKS) return false;
     const snapshotId = randomSnapshotId(entry.rev, now);
-    const stmts = [
-      {
-        sql: `DELETE FROM buckets_snapshot_chunks
-              WHERE NOT EXISTS (
-                SELECT 1 FROM buckets_snapshot_chunks c
-                WHERE c.chunk_idx = 0
-                  AND (c.rev > ? OR (c.rev = ? AND c.fetch_start <= ? AND c.fetch_end >= ?))
-              )`,
-        params: [entry.rev, entry.rev, entry.fetchStart, entry.fetchEnd],
-      },
-    ];
+    // Monotonic guard: NEVER downgrade a strictly newer rev. When `forceReplace` is set
+    // (corrupted snapshot self-heal or stale >35d horizon trim), allow replacing at the same rev.
+    const deleteGuardSql = forceReplace
+      ? `DELETE FROM buckets_snapshot_chunks
+         WHERE NOT EXISTS (
+           SELECT 1 FROM buckets_snapshot_chunks c
+           WHERE c.chunk_idx = 0 AND c.rev > ?
+         )`
+      : `DELETE FROM buckets_snapshot_chunks
+         WHERE NOT EXISTS (
+           SELECT 1 FROM buckets_snapshot_chunks c
+           WHERE c.chunk_idx = 0
+             AND (c.rev > ? OR (c.rev = ? AND c.fetch_start <= ? AND c.fetch_end >= ?))
+         )`;
+    const deleteParams = forceReplace
+      ? [entry.rev]
+      : [entry.rev, entry.rev, entry.fetchStart, entry.fetchEnd];
+    const stmts = [{ sql: deleteGuardSql, params: deleteParams }];
     for (let i = 0; i < totalChunks; i += 1) {
       const slice = payload.slice(i * SNAPSHOT_CHUNK_CHARS, (i + 1) * SNAPSHOT_CHUNK_CHARS);
       stmts.push({
@@ -476,6 +504,7 @@ async function persistBucketsSnapshot(db, entry, now) {
     }
     await db.batch(stmts);
     state.lastKnownSnapshotRev = Math.max(state.lastKnownSnapshotRev, entry.rev);
+    state.lastSnapshotWindow = { fetchStart: entry.fetchStart, fetchEnd: entry.fetchEnd };
     return true;
   } catch (err) {
     // Snapshot persistence is strictly an optimization; never fail the read path.
@@ -488,8 +517,8 @@ async function persistBucketsSnapshot(db, entry, now) {
   }
 }
 
-function scheduleSnapshotRefresh(db, entry, now) {
-  const promise = persistBucketsSnapshot(db, entry, now);
+function scheduleSnapshotRefresh(db, entry, now, opts = {}) {
+  const promise = persistBucketsSnapshot(db, entry, now, opts);
   if (typeof db.waitUntil === 'function') {
     db.waitUntil(promise);
     return null;
@@ -543,6 +572,21 @@ export function planBucketsRead(db, { queryStart, queryEnd, forceMiss = false, n
   if (!db || db.atomicBucketsRev !== true || !db.d1Ref) {
     return { enabled: false };
   }
+  const hotFloorMs = computeHotFloorMs(now);
+  // Long historical queries (e.g. 30d/cycle prev comparison or 365d custom reports) bypass the
+  // bounded 35-day hot cache & snapshot so one historical request can NEVER poison global latency/CPU.
+  if (queryStart < hotFloorMs) {
+    const fetchStart = Math.floor(queryStart / HOUR_MS) * HOUR_MS;
+    return {
+      enabled: true,
+      mode: 'full',
+      ephemeral: true,
+      fetchStart,
+      fetchEnd: queryEnd,
+      needVerify: false,
+      stmts: [{ sql: FULL_BUCKETS_SELECT_SQL, params: [fetchStart, queryEnd] }],
+    };
+  }
   const state = getState(db, true);
   const wallNow = Date.now();
   const needVerify = !isBucketTriggersFresh(state, wallNow);
@@ -591,7 +635,7 @@ export function planBucketsRead(db, { queryStart, queryEnd, forceMiss = false, n
     }
   }
 
-  const { fetchStart, fetchEnd } = computeOutwardWindow(queryStart, queryEnd, state.entry || state.lastSnapshotWindow);
+  const { fetchStart, fetchEnd } = computeOutwardWindow(queryStart, queryEnd, state.entry || state.lastSnapshotWindow, now);
   const stmts = [
     { sql: FULL_BUCKETS_SELECT_SQL, params: [fetchStart, fetchEnd] },
     boundsStmt,
@@ -600,6 +644,7 @@ export function planBucketsRead(db, { queryStart, queryEnd, forceMiss = false, n
   return {
     enabled: true,
     mode: 'full',
+    ephemeral: false,
     fetchStart,
     fetchEnd,
     needVerify,
@@ -614,6 +659,7 @@ export async function resolveBucketsRead(
 ) {
   const state = getState(db, true);
   const wallNow = Date.now();
+  const hotFloorMs = computeHotFloorMs(now);
 
   if (plan.mode === 'warm-delta') {
     const [boundsRows, changeRows, dirtyBucketRows, verifyRows] = results;
@@ -640,13 +686,21 @@ export async function resolveBucketsRead(
     if (!applied.ok) {
       return { ok: false, retryFull: true };
     }
+    const staleHorizon = plan.entry.fetchStart < hotFloorMs && queryStart >= hotFloorMs;
+    const trimmedStart = staleHorizon ? Math.max(hotFloorMs, Math.floor(queryStart / HOUR_MS) * HOUR_MS) : plan.entry.fetchStart;
+    const nextBuckets = staleHorizon ? filterByRange(applied.buckets, trimmedStart, plan.entry.fetchEnd) : applied.buckets;
     const nextEntry = {
       rev: applied.rev,
-      fetchStart: plan.entry.fetchStart,
+      fetchStart: trimmedStart,
       fetchEnd: plan.entry.fetchEnd,
-      buckets: applied.buckets,
+      buckets: nextBuckets,
     };
-    if (applied.rev !== plan.entry.rev) {
+    if (staleHorizon) {
+      state.entry = nextEntry;
+      state.forceFullNext = false;
+      const p = scheduleSnapshotRefresh(db, nextEntry, now, { forceReplace: true });
+      if (p) await p;
+    } else if (applied.rev !== plan.entry.rev) {
       setWarmBucketsEntry(db, nextEntry);
       if (state.lastKnownSnapshotRev >= 0 && applied.rev - state.lastKnownSnapshotRev >= SNAPSHOT_REFRESH_DELTA_REVS) {
         const p = scheduleSnapshotRefresh(db, nextEntry, now);
@@ -668,10 +722,14 @@ export async function resolveBucketsRead(
       return { ok: false, retryFull: true };
     }
     const snapMeta = validateAndAssembleSnapshotMeta(chunkRows);
-    if (snapMeta) {
-      state.lastSnapshotWindow = { fetchStart: snapMeta.fetchStart, fetchEnd: snapMeta.fetchEnd };
+    if (!snapMeta) {
+      if (Array.isArray(chunkRows) && chunkRows.length > 0) {
+        state.corruptSnapshotDetected = true;
+      }
+      return { ok: false, retryFull: true };
     }
-    if (!snapMeta || snapMeta.fetchStart > queryStart || snapMeta.fetchEnd < queryEnd) {
+    state.lastSnapshotWindow = { fetchStart: snapMeta.fetchStart, fetchEnd: snapMeta.fetchEnd };
+    if (snapMeta.fetchStart > queryStart || snapMeta.fetchEnd < queryEnd) {
       return { ok: false, retryFull: true };
     }
     if (!Array.isArray(boundsRows) || boundsRows.length !== 1) {
@@ -681,6 +739,7 @@ export async function resolveBucketsRead(
     const maxRev = Number(boundsRows[0].max_rev);
     const baseRows = await decodeBucketsSnapshot(snapMeta.encoding, snapMeta.payload);
     if (!baseRows) {
+      state.corruptSnapshotDetected = true;
       return { ok: false, retryFull: true };
     }
     const applied = validateAndApplyDelta(baseRows, snapMeta.rev, {
@@ -693,16 +752,26 @@ export async function resolveBucketsRead(
       return { ok: false, retryFull: true };
     }
     state.lastKnownSnapshotRev = Math.max(state.lastKnownSnapshotRev, snapMeta.rev);
+    const staleHorizon = snapMeta.fetchStart < hotFloorMs && queryStart >= hotFloorMs;
+    const trimmedStart = staleHorizon ? Math.max(hotFloorMs, Math.floor(queryStart / HOUR_MS) * HOUR_MS) : snapMeta.fetchStart;
+    const nextBuckets = staleHorizon ? filterByRange(applied.buckets, trimmedStart, snapMeta.fetchEnd) : applied.buckets;
     const nextEntry = {
       rev: applied.rev,
-      fetchStart: snapMeta.fetchStart,
+      fetchStart: trimmedStart,
       fetchEnd: snapMeta.fetchEnd,
-      buckets: applied.buckets,
+      buckets: nextBuckets,
     };
-    setWarmBucketsEntry(db, nextEntry);
-    if (applied.rev - snapMeta.rev >= SNAPSHOT_REFRESH_DELTA_REVS) {
-      const p = scheduleSnapshotRefresh(db, nextEntry, now);
+    if (staleHorizon) {
+      state.entry = nextEntry;
+      state.forceFullNext = false;
+      const p = scheduleSnapshotRefresh(db, nextEntry, now, { forceReplace: true });
       if (p) await p;
+    } else {
+      setWarmBucketsEntry(db, nextEntry);
+      if (applied.rev - snapMeta.rev >= SNAPSHOT_REFRESH_DELTA_REVS) {
+        const p = scheduleSnapshotRefresh(db, nextEntry, now);
+        if (p) await p;
+      }
     }
     return {
       ok: true,
@@ -723,6 +792,12 @@ export async function resolveBucketsRead(
       fallbackBuckets: filterByRange(frozen, plan.fetchStart, queryEnd),
     };
   }
+  if (plan.ephemeral || queryStart < hotFloorMs) {
+    return {
+      ok: true,
+      buckets: filterByRange(frozen, queryStart, queryEnd),
+    };
+  }
   const triggersOk = isBucketTriggersFresh(state, wallNow);
   const maxRev = Array.isArray(boundsRows) && boundsRows.length === 1 ? Number(boundsRows[0].max_rev) : NaN;
   if (triggersOk && Number.isSafeInteger(maxRev) && maxRev >= 0) {
@@ -732,8 +807,13 @@ export async function resolveBucketsRead(
       fetchEnd: plan.fetchEnd,
       buckets: frozen,
     };
+    const forceReplace = Boolean(
+      state.corruptSnapshotDetected ||
+        (state.lastSnapshotWindow && state.lastSnapshotWindow.fetchStart < hotFloorMs),
+    );
+    state.corruptSnapshotDetected = false;
     setWarmBucketsEntry(db, nextEntry);
-    const p = scheduleSnapshotRefresh(db, nextEntry, now);
+    const p = scheduleSnapshotRefresh(db, nextEntry, now, { forceReplace });
     if (p) await p;
   }
   return {

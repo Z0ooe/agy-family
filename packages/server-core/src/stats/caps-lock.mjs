@@ -707,6 +707,7 @@ export async function computeCreditsReconciliation(
   settings,
   cycleInfo = null,
   preloadedSnapshots = null,
+  { preloadedBuckets = null, preloadedBucketsRange = null } = {},
 ) {
   const snapshots = Array.isArray(preloadedSnapshots)
     ? preloadedSnapshots
@@ -755,10 +756,23 @@ export async function computeCreditsReconciliation(
 
   const winStartHour = Math.floor(previous.recorded_at / HOUR_MS) * HOUR_MS;
   const winEndHour = Math.floor(latest.recorded_at / HOUR_MS) * HOUR_MS + HOUR_MS;
-  const rawWinBuckets = await db.all(
-    'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?',
-    [winStartHour, winEndHour],
+  const canReusePreloaded = Boolean(
+    Array.isArray(preloadedBuckets) &&
+      preloadedBucketsRange &&
+      Number.isFinite(preloadedBucketsRange.startMs) &&
+      Number.isFinite(preloadedBucketsRange.endMs) &&
+      winStartHour >= preloadedBucketsRange.startMs &&
+      winEndHour - HOUR_MS <= preloadedBucketsRange.endMs,
   );
+  const rawWinBuckets = canReusePreloaded
+    ? preloadedBuckets.filter((r) => {
+        const h = Number(r.bucket_hour_ms);
+        return h >= winStartHour && h < winEndHour;
+      })
+    : await db.all(
+        'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?',
+        [winStartHour, winEndHour],
+      );
 
   let reportedUsd = 0;
   let reportedSteps = 0;

@@ -1568,3 +1568,229 @@ test('D1 v2 edge cases: changelog prune past cursor, corrupted snapshot fallback
     env.d1.close();
   }
 });
+
+test('Carbon P1-01 regression: 35d sliding snapshot horizon prevents backward ratchet & custom-query poisoning, and corrupt snapshot self-heals at same rev', async () => {
+  const dec30 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  const env = await setupFamily(dec30);
+  try {
+    const old2025 = Date.UTC(2025, 5, 15, 10, 0, 0);
+    const dec20 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const jun20 = Date.UTC(2027, 5, 20, 10, 0, 0);
+    for (const [hr, usd] of [[old2025, 9.0], [dec20, 3.0], [jun20, 4.0]]) {
+      await env.db.run(
+        `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+         VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 500000, 50000, 0, 0, 5, ?, ?)`,
+        [env.bob.id, hr, usd, hr + 60_000],
+      );
+    }
+
+    // 1. Dec 30 warm read persists bounded snapshot (encoding = 'json-v1', fetch_start >= Dec 30 - 35d)
+    const bDec = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(bDec.status, 200);
+    const snapDec = env.d1.raw.prepare('SELECT encoding, rev, fetch_start, fetch_end FROM buckets_snapshot_chunks WHERE chunk_idx = 0').get();
+    assert.equal(snapDec.encoding, 'json-v1');
+    assert.ok(snapDec.fetch_start >= dec30 - 35 * DAY_MS - HOUR_MS);
+
+    // 2. Single 2-year custom query MUST return accurate 2025 data WITHOUT poisoning buckets_snapshot_chunks!
+    const customRes = await env.req(env.makeApp(), '/api/board?period=custom&from=2025-01-01&to=2026-12-30', {
+      headers: env.adminHeaders,
+    });
+    assert.equal(customRes.status, 200);
+    assert.ok(customRes.data.summary.totalUsd > 0);
+    const snapAfterCustom = env.d1.raw.prepare('SELECT fetch_start, fetch_end FROM buckets_snapshot_chunks WHERE chunk_idx = 0').get();
+    assert.equal(snapAfterCustom.fetch_start, snapDec.fetch_start, 'Custom historical query must never ratchet snapshot fetch_start backward');
+
+    // 3. Corrupted snapshot at the SAME rev must self-heal immediately on the next cold isolate read
+    env.d1.raw.exec("UPDATE buckets_snapshot_chunks SET payload = '!!!corrupt!!!' WHERE chunk_idx = 0");
+    const isoRepair = env.d1.createSecondaryIsolateBinding();
+    const repairedRes = await env.req(env.makeApp(isoRepair), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(repairedRes.status, 200);
+    // Next brand-new cold isolate must now hit the repaired snapshot with 0 full bucket scans!
+    const isoAfterRepair = env.d1.createSecondaryIsolateBinding();
+    env.d1.resetStats();
+    const hitAfterRepair = await env.req(env.makeApp(isoAfterRepair), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(hitAfterRepair.status, 200);
+    assert.equal(env.d1.stats.fullBucketQueries, 0, 'Self-healed snapshot must serve subsequent cold isolates with 0 full scans');
+
+    // 4. Advance clock 6 months to June 2027 -> snapshot fetch_start MUST slide forward (>= Jun 2027 - 35d), never pinned to Dec 2026!
+    const jun28 = Date.UTC(2027, 5, 28, 10, 0, 0);
+    env.setClock(jun28);
+    const isoJun = env.d1.createSecondaryIsolateBinding();
+    const bJun = await env.req(env.makeApp(isoJun), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(bJun.status, 200);
+    const snapJun = env.d1.raw.prepare('SELECT fetch_start, fetch_end FROM buckets_snapshot_chunks WHERE chunk_idx = 0').get();
+    assert.ok(snapJun.fetch_start >= jun28 - 35 * DAY_MS - HOUR_MS, `Snapshot fetch_start must slide forward, got ${new Date(snapJun.fetch_start).toISOString()}`);
+  } finally {
+    env.d1.close();
+  }
+});
+
+test('Carbon P1-02 regression: credits reconciliation reuses cached buckets (0 extra D1 scans) & extreme 1,000-bucket auto-cap + dual-pool acute drop + mismatch + legacy reset + waitUntil stays <= 45 D1 calls', async () => {
+  const t = Date.UTC(2026, 11, 28, 10, 15, 0);
+  const env = await setupFamily(t);
+  const origNow = Date.now;
+  const origFetch = globalThis.fetch;
+  let clock = t;
+  Date.now = () => clock;
+  globalThis.fetch = async () => new Response('ok', { status: 200 });
+  try {
+    const addMember = async (name) => {
+      const email = name.toLowerCase() + '@example.test';
+      const r = await env.req(env.makeApp(), '/api/admin/members', {
+        method: 'POST',
+        headers: env.adminHeaders,
+        body: { name, role: 'member', email },
+      });
+      return { ...r.data.member, token: r.data.token, hash: await sha256Hex(email) };
+    };
+    const jim = await addMember('Jim');
+    const leo = await addMember('Leo');
+
+    // Record 2 AI Credits snapshots inside the current month so computeCreditsReconciliation is active
+    await env.db.run(
+      `INSERT INTO credit_snapshots (id, balance, note, recorded_at) VALUES ('cs_1', 10000, 'start', ?), ('cs_2', 9500, 'mid', ?)`,
+      [t - 2 * DAY_MS, t],
+    );
+    const curHour = Math.floor(t / HOUR_MS) * HOUR_MS;
+    await env.db.run(
+      `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+       VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 2000000, 200000, 0, 0, 10, 3.0, ?)`,
+      [env.bob.id, curHour - DAY_MS, t - DAY_MS],
+    );
+
+    // 1. Warm board/status with >= 2 credit_snapshots MUST read 0 usage_buckets rows (no bypass in computeCreditsReconciliation!)
+    const warm1 = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(warm1.status, 200);
+    assert.ok(warm1.data.creditsReconciliation.hasSnapshots);
+    assert.ok(warm1.data.creditsReconciliation.reportedUsd > 0);
+
+    env.d1.resetStats();
+    const warm2 = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(warm2.status, 200);
+    assert.equal(warm2.data.creditsReconciliation.reportedUsd, warm1.data.creditsReconciliation.reportedUsd);
+    assert.equal(env.d1.stats.fullBucketQueries, 0, 'computeCreditsReconciliation must reuse cached buckets without raw D1 scan');
+    assert.equal(env.d1.stats.bucketRowsReturned, 0);
+
+    // 2. Extreme Carbon stress test: per-member dailyCapUsd=1 (triggers usageReceivedDuringLock),
+    //    2 online mismatch peers (triggers ghost.online), dual-pool acute unattributed drop,
+    //    prior auth_failures row, legacy schema_version reset, webhook enabled, 1,000 buckets, AND waitUntil!
+    await env.req(env.makeApp(), `/api/admin/members/${env.bob.id}`, {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: { dailyCapUsd: 1 },
+    });
+    await env.req(env.makeApp(), '/api/admin/settings', {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: {
+        syncIntervalSeconds: 60,
+        boardAccessMode: 'cli-only',
+        overQuotaAction: 'auto-lock',
+        defaultDailyCapUsd: 1,
+        defaultWeeklyCapUsd: 5,
+        defaultCycleCapUsd: 20,
+        webhookUrl: 'https://hook.test/alert',
+        webhookType: 'generic',
+      },
+    });
+    const otherApp = env.makeApp(env.d1.createSecondaryIsolateBinding());
+    const four = (weekly, short) => ({
+      emailHash: env.bob.hash,
+      planTier: 'Google AI Ultra',
+      observedAt: clock,
+      buckets: Object.fromEntries(
+        ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map((id) => [
+          id,
+          {
+            remainingFraction: id.endsWith('5h') ? short : weekly,
+            resetTime: new Date(clock + (id.endsWith('5h') ? 3 * HOUR_MS : 4 * DAY_MS)).toISOString(),
+          },
+        ]),
+      ),
+    });
+    const syncReq = (fn, m, extra = {}) =>
+      env.req(fn, '/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${m.token}` },
+        body: { deviceId: 'dev_' + m.name, syncedAt: clock, account: { emailHash: m.hash }, buckets: [], ...extra },
+      });
+
+    // Establish initial bob over-cap usage + baseline quota + 2 online mismatch teammates
+    await syncReq(otherApp, env.bob, {
+      incompleteSync: false,
+      lookbackDays: 30,
+      odometer: { dbFiles: 1, allTimeTokens: 1_000_000, allTimeSteps: 10 },
+      client: { kind: 'cli', version: '0.7.31' },
+      usageThroughAt: clock,
+      subscriptionQuota: four(0.9, 0.9),
+      buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 10_000_000, outputTokens: 2_000_000, steps: 10 }],
+    });
+    for (const m of [jim, leo]) {
+      await env.req(otherApp, '/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${m.token}` },
+        body: {
+          deviceId: 'dev_' + m.name,
+          syncedAt: clock,
+          usageThroughAt: clock,
+          account: { status: 'mismatch' },
+          buckets: [],
+        },
+      });
+    }
+
+    // Advance 10m (> 3m grace so usageReceivedDuringLock fires!), inject prior auth failure & legacy schema_version reset
+    clock += 10 * 60_000;
+    env.setClock(clock);
+    env.d1.raw.exec("UPDATE settings SET value = '2026-12-29.1' WHERE key = 'schema_version'");
+    env.d1.raw.prepare("INSERT OR REPLACE INTO auth_failures (bucket, failures, last_failure_at) VALUES ('sync-auth:local', 1, ?)").run(clock - 1000);
+
+    let d1Calls = 0;
+    const waitUntilPromises = [];
+    const baseBinding = env.d1.createSecondaryIsolateBinding();
+    const wrap = (p) => ({
+      sql: p.sql,
+      bound: p.bound,
+      bind: (...a) => wrap(p.bind(...a)),
+      async first() { d1Calls += 1; return p.first(); },
+      async all() { d1Calls += 1; return p.all(); },
+      async run() { d1Calls += 1; return p.run(); },
+    });
+    const meteredBinding = {
+      prepare(sql) { return wrap(baseBinding.prepare(sql)); },
+      async batch(stmts) { d1Calls += 1; return baseBinding.batch(stmts); },
+    };
+    const localEnv = {
+      DB: meteredBinding,
+      BOARD_HOST: 'board.test',
+      AGY_FAMILY_ADMIN_KEY: 'admin-key-test',
+      AGY_RATE: { limit: async () => ({ success: true }) },
+    };
+    const guarded = (r) => guardEntry.fetch(r, localEnv, { waitUntil: (p) => waitUntilPromises.push(p) });
+
+    const stressRes = await syncReq(guarded, env.bob, {
+      incompleteSync: false,
+      lookbackDays: 30,
+      odometer: { dbFiles: 1, allTimeTokens: 5_600_000, allTimeSteps: 1000 },
+      client: { kind: 'cli', version: '0.7.31' },
+      usageThroughAt: clock,
+      subscriptionQuota: four(0.13, 0),
+      buckets: Array.from({ length: 1000 }, (_, i) => ({
+        hourMs: curHour - Math.floor(i / 2) * HOUR_MS,
+        source: 'cli',
+        model: i % 2 ? 'Gemini 4 Neon' : 'Claude Opus 4.6',
+        inputTokens: 5000,
+        outputTokens: 600,
+        steps: 1,
+      })),
+    });
+    await Promise.all(waitUntilPromises);
+    assert.equal(stressRes.status, 200);
+    assert.equal(stressRes.data.acceptedBuckets, 1000);
+    assert.ok(d1Calls <= 45, `Extreme stress sync (incl. waitUntil & legacy schema reset) must stay <= 45 D1 calls (<50 limit), got ${d1Calls}`);
+  } finally {
+    Date.now = origNow;
+    globalThis.fetch = origFetch;
+    env.d1.close();
+  }
+});
