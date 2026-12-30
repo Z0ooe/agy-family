@@ -253,15 +253,13 @@ export async function buildBoardPayload(
   let memberQuotasById = null;
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const bucketsPlan = planBucketsRead(db, { queryStart, queryEnd, forceMiss });
+    const bucketsPlan = planBucketsRead(db, { queryStart, queryEnd, forceMiss, now });
     const boardReadStmts = [
       {
         sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_pool, lock_reason, lock_until, locked_at, usage_since FROM members WHERE active = 1 ORDER BY created_at ASC',
       },
       ...(bucketsPlan.enabled
-        ? bucketsPlan.bucketsStmt
-          ? [bucketsPlan.bucketsStmt]
-          : []
+        ? []
         : [
             {
               sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
@@ -286,13 +284,12 @@ export async function buildBoardPayload(
         optional: true,
       },
     ];
-    let revIdx = -1;
-    let checkpointsIdx = -1;
+    let planStartIdx = -1;
+    let planEndIdx = -1;
     if (bucketsPlan.enabled) {
-      revIdx = boardReadStmts.length;
-      boardReadStmts.push(bucketsPlan.revStmt);
-      checkpointsIdx = boardReadStmts.length;
-      boardReadStmts.push(bucketsPlan.checkpointsStmt);
+      planStartIdx = boardReadStmts.length;
+      for (const s of bucketsPlan.stmts) boardReadStmts.push(s);
+      planEndIdx = boardReadStmts.length;
     }
     let versionBlockedIdx = -1;
     if (effectiveMinClientVersion) {
@@ -305,7 +302,7 @@ export async function buildBoardPayload(
     const boardReadResults = await runBatchRead(db, boardReadStmts);
     let cursor = 0;
     membersRaw = boardReadResults[cursor++] || [];
-    const rawBucketsFetched = !bucketsPlan.enabled || bucketsPlan.bucketsStmt ? boardReadResults[cursor++] || [] : [];
+    const rawBucketsFetched = !bucketsPlan.enabled ? boardReadResults[cursor++] || [] : [];
     integrityRows = boardReadResults[cursor++] || [];
     knownDeviceRows = boardReadResults[cursor++] || [];
     subQuotaRows = boardReadResults[cursor++] || [];
@@ -327,16 +324,15 @@ export async function buildBoardPayload(
     const needWiderDropSnapshots = effectiveQueryStart < dropSnapshotsSince;
 
     if (bucketsPlan.enabled) {
-      const resolved = resolveBucketsRead(db, bucketsPlan, {
+      const resolved = await resolveBucketsRead(db, bucketsPlan, {
         queryStart: effectiveQueryStart,
         queryEnd,
-        fetchedRows: rawBucketsFetched,
-        revRows: boardReadResults[revIdx] || [],
-        checkpointRows: boardReadResults[checkpointsIdx] || [],
+        results: boardReadResults.slice(planStartIdx, planEndIdx),
+        now,
       });
       if ((resolved.ok && !needWiderDropSnapshots) || attempt === 4) {
         queryStart = effectiveQueryStart;
-        buckets = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawBucketsFetched;
+        buckets = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || [];
         break;
       }
       queryStart = effectiveQueryStart;
@@ -1167,6 +1163,7 @@ export async function buildMemberDetailPayload(
       queryStart: earliestGroupWin,
       queryEnd: latestGroupWin,
       forceMiss: detailForceMiss,
+      now,
     });
     const detailReadStmts = [
       {
@@ -1174,9 +1171,7 @@ export async function buildMemberDetailPayload(
       },
       { sql: 'SELECT * FROM subscription_quotas', optional: true },
       ...(detailBucketsPlan.enabled
-        ? detailBucketsPlan.bucketsStmt
-          ? [detailBucketsPlan.bucketsStmt]
-          : []
+        ? []
         : [
             {
               sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
@@ -1196,13 +1191,12 @@ export async function buildMemberDetailPayload(
         optional: true,
       },
     ];
-    let detailRevIdx = -1;
-    let detailCpIdx = -1;
+    let detailPlanStartIdx = -1;
+    let detailPlanEndIdx = -1;
     if (detailBucketsPlan.enabled) {
-      detailRevIdx = detailReadStmts.length;
-      detailReadStmts.push(detailBucketsPlan.revStmt);
-      detailCpIdx = detailReadStmts.length;
-      detailReadStmts.push(detailBucketsPlan.checkpointsStmt);
+      detailPlanStartIdx = detailReadStmts.length;
+      for (const s of detailBucketsPlan.stmts) detailReadStmts.push(s);
+      detailPlanEndIdx = detailReadStmts.length;
     }
     let detailBlockedIdx = -1;
     if (effectiveMin) {
@@ -1217,7 +1211,7 @@ export async function buildMemberDetailPayload(
     let dCursor = 0;
     activeMembers = detailResults[dCursor++] || [];
     detailQuotaRows = detailResults[dCursor++] || [];
-    const rawDetailBuckets = !detailBucketsPlan.enabled || detailBucketsPlan.bucketsStmt ? detailResults[dCursor++] || [] : [];
+    const rawDetailBuckets = !detailBucketsPlan.enabled ? detailResults[dCursor++] || [] : [];
     allDevices = detailResults[dCursor++] || [];
     rawDetailPoolChanges = detailResults[dCursor++] || [];
     rawDetailDropSnapshots = detailResults[dCursor++] || [];
@@ -1238,16 +1232,15 @@ export async function buildMemberDetailPayload(
     const needWiderDetailDrops = effectiveStart < detailDropSnapshotsSince;
 
     if (detailBucketsPlan.enabled) {
-      const resolved = resolveBucketsRead(db, detailBucketsPlan, {
+      const resolved = await resolveBucketsRead(db, detailBucketsPlan, {
         queryStart: effectiveStart,
         queryEnd: latestGroupWin,
-        fetchedRows: rawDetailBuckets,
-        revRows: detailResults[detailRevIdx] || [],
-        checkpointRows: detailResults[detailCpIdx] || [],
+        results: detailResults.slice(detailPlanStartIdx, detailPlanEndIdx),
+        now,
       });
       if ((resolved.ok && !needWiderDetailDrops) || attempt === 4) {
         earliestGroupWin = effectiveStart;
-        groupRows = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || rawDetailBuckets;
+        groupRows = resolved.ok ? resolved.buckets : resolved.fallbackBuckets || [];
         break;
       }
       earliestGroupWin = effectiveStart;

@@ -5,8 +5,9 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import {
   ensureSchemaVersioned,
   pruneStaleRecords,
+  SETTINGS_REV_TRIGGER_NAMES,
+  USAGE_BUCKETS_CHG_TRIGGER_NAMES,
   USAGE_BUCKETS_REV_KEY,
-  USAGE_BUCKETS_REV_TRIGGER_NAMES,
 } from '../packages/server-core/src/schema.mjs';
 import { loadSettings } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { clearBucketsCache } from '../packages/server-core/src/stats/buckets-cache.mjs';
@@ -17,17 +18,20 @@ import guardEntry from '../maintenance/guard.mjs';
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
-function createInstrumentedD1({ failRevUpsertOnce = false } = {}) {
+function createInstrumentedD1() {
   const raw = new DatabaseSync(':memory:');
   const stats = {
     fullBucketQueries: 0,
     deltaBucketQueries: 0,
-    checkpointQueries: 0,
     bucketRowsReturned: 0,
+    sqliteMasterQueries: 0,
+    fullSettingsQueries: 0,
+    settingsMetaQueries: 0,
+    snapshotChunkReads: 0,
+    snapshotChunkWrites: 0,
     batchCalls: 0,
     totalStatements: 0,
   };
-  let failNextRev = failRevUpsertOnce;
 
   function isReadSql(sql) {
     return /^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql);
@@ -35,22 +39,33 @@ function createInstrumentedD1({ failRevUpsertOnce = false } = {}) {
 
   function trackSql(sql, rows = []) {
     stats.totalStatements += 1;
+    if (/FROM\s+sqlite_master\b/i.test(sql)) {
+      stats.sqliteMasterQueries += 1;
+    }
+    if (/^\s*SELECT\s+key\s*,\s*value\s+FROM\s+settings\b/i.test(sql)) {
+      stats.fullSettingsQueries += 1;
+    }
+    if (/FROM\s+settings_meta\b/i.test(sql)) {
+      stats.settingsMetaQueries += 1;
+    }
+    if (/SELECT\b[\s\S]*FROM\s+buckets_snapshot_chunks\b/i.test(sql) && !/^\s*WITH\b/i.test(sql) && !/FROM\s+usage_buckets_changes\b/i.test(sql)) {
+      stats.snapshotChunkReads += 1;
+    }
+    if (/INSERT\s+OR\s+IGNORE\s+INTO\s+buckets_snapshot_chunks\b/i.test(sql)) {
+      stats.snapshotChunkWrites += 1;
+    }
     if (/FROM\s+usage_buckets\b/i.test(sql)) {
-      if (/WHERE\s+quota_checkpoints\s+IS\s+NOT\s+NULL/i.test(sql)) {
-        stats.checkpointQueries += 1;
-      } else {
-        if (Array.isArray(rows) && rows.length <= 5) stats.deltaBucketQueries += 1;
-        else stats.fullBucketQueries += 1;
+      if (/^\s*WITH\s+(?:recent|snap)\b/i.test(sql)) {
+        stats.deltaBucketQueries += 1;
+        stats.bucketRowsReturned += Array.isArray(rows) ? rows.length : 0;
+      } else if (/FROM\s+usage_buckets\s+WHERE\s+bucket_hour_ms\s*>=/i.test(sql)) {
+        stats.fullBucketQueries += 1;
         stats.bucketRowsReturned += Array.isArray(rows) ? rows.length : 0;
       }
     }
   }
 
   function execOne(sql, bound) {
-    if (failNextRev && /INSERT\s+INTO\s+settings\b/i.test(sql) && bound?.[0] === USAGE_BUCKETS_REV_KEY) {
-      failNextRev = false;
-      throw new Error('D1_ERROR: injected rev upsert failure');
-    }
     const stmt = raw.prepare(sql);
     if (isReadSql(sql)) {
       const results = stmt.all(...bound);
@@ -115,14 +130,15 @@ function createInstrumentedD1({ failRevUpsertOnce = false } = {}) {
     createSecondaryIsolateBinding: createBinding,
     raw,
     stats,
-    injectFailRevUpsertOnce() {
-      failNextRev = true;
-    },
     resetStats() {
       stats.fullBucketQueries = 0;
       stats.deltaBucketQueries = 0;
-      stats.checkpointQueries = 0;
       stats.bucketRowsReturned = 0;
+      stats.sqliteMasterQueries = 0;
+      stats.fullSettingsQueries = 0;
+      stats.settingsMetaQueries = 0;
+      stats.snapshotChunkReads = 0;
+      stats.snapshotChunkWrites = 0;
       stats.batchCalls = 0;
       stats.totalStatements = 0;
     },
@@ -213,7 +229,8 @@ test('buckets cache: 0 base bucket scans on /api/member/status & /api/board hits
     assert.equal(env.d1.stats.bucketRowsReturned, 20);
     assert.ok(b1.data.cycleInfo.cycleUsedUsd > 0);
 
-    // 2. 10 repeated /api/member/status and /api/board calls read ZERO base usage_buckets rows!
+    // 2. 10 repeated /api/member/status and /api/board calls read ZERO usage_buckets rows,
+    //    ZERO sqlite_master scans, and ZERO full settings scans!
     env.d1.resetStats();
     for (let i = 0; i < 10; i += 1) {
       env.setClock(now + (i + 1) * 5_000);
@@ -225,9 +242,12 @@ test('buckets cache: 0 base bucket scans on /api/member/status & /api/board hits
     const b2 = await env.req(env.makeApp(), '/api/board?period=today', { headers: env.adminHeaders });
     assert.equal(b2.status, 200);
     assert.equal(b2.data.cycleInfo.cycleUsedUsd, b1.data.cycleInfo.cycleUsedUsd);
-    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Warm cache hits must read 0 base usage_buckets rows');
+    assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Warm cache hits must read 0 usage_buckets rows');
+    assert.equal(env.d1.stats.sqliteMasterQueries, 0, 'Warm isolate must never rescan sqlite_master per request');
+    assert.equal(env.d1.stats.fullSettingsQueries, 0, 'Warm isolate must validate settings via 1-row settings_meta');
+    assert.ok(env.d1.stats.settingsMetaQueries >= 10);
 
-    // 3. Normal 60s POST /api/sync writes 1 current-hour bucket -> atomic CAS delta refresh reads ONLY 1 row (not 21)!
+    // 3. Normal 60s POST /api/sync writes 1 current-hour bucket -> delta refresh reads ONLY 1 row (not 21)!
     env.setClock(now + 60_000);
     env.d1.resetStats();
     const syncRes = await env.req(env.makeApp(), '/api/sync', {
@@ -244,6 +264,39 @@ test('buckets cache: 0 base bucket scans on /api/member/status & /api/board hits
     assert.equal(syncRes.status, 200);
     assert.equal(env.d1.stats.fullBucketQueries, 0, 'Delta refresh must not rescan full month');
     assert.equal(env.d1.stats.bucketRowsReturned, 1, 'Delta refresh must read only the 1 dirty current-hour row');
+
+    // 4. Cross-isolate warm delta & brand-new cold isolate snapshot hydration read ZERO full scans!
+    const iso2 = env.d1.createSecondaryIsolateBinding();
+    env.d1.resetStats();
+    const coldIso2 = await env.req(env.makeApp(iso2), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(coldIso2.status, 200);
+    assert.equal(coldIso2.data.cycleInfo.cycleUsedUsd, syncRes.data.member.cycleUsedUsd + b1.data.cycleInfo.cycleUsedUsd);
+    assert.equal(env.d1.stats.fullBucketQueries, 0, 'Cold isolate must hydrate from buckets_snapshot_chunks + delta without full scan');
+    assert.equal(env.d1.stats.snapshotChunkReads, 1);
+    assert.equal(env.d1.stats.bucketRowsReturned, 1, 'Cold isolate only reads the 1 dirty row written after snapshot');
+    assert.equal(env.d1.stats.sqliteMasterQueries, 1, 'Cold isolate verifies triggers exactly once across settings + buckets');
+
+    // Now isolate 1 writes a 2nd bucket -> warm isolate 2 pulls ONLY 1 dirty row in 1 batch with 0 full scans!
+    env.setClock(now + 120_000);
+    await env.req(env.makeApp(), '/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.owner.token}` },
+      body: {
+        deviceId: 'dev_owner',
+        syncedAt: now + 120_000,
+        usageThroughAt: now + 120_000,
+        account: { emailHash: env.owner.hash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_500_000, outputTokens: 150_000, steps: 8 }],
+      },
+    });
+    env.d1.resetStats();
+    const crossIso2 = await env.req(env.makeApp(iso2), '/api/member/status', {
+      headers: { Authorization: `Bearer ${env.bob.token}` },
+    });
+    assert.equal(crossIso2.status, 200);
+    assert.equal(env.d1.stats.fullBucketQueries, 0, 'Cross-isolate write must be absorbed via incremental delta without full scan');
+    assert.equal(env.d1.stats.bucketRowsReturned, 1, 'Cross-isolate delta must read only the 1 dirty hour');
+    assert.equal(env.d1.stats.sqliteMasterQueries, 0);
 
     // Subsequent /api/member/status hits the merged 21-row cache (0 base bucket rows read!)
     env.d1.resetStats();
@@ -304,10 +357,10 @@ test('P1-01 regression: live auth/boardAccessMode/boardViewKey never bypassed & 
     assert.equal((await env.req(env.makeApp(iso1), '/api/board?period=today&key=secret-key-1')).status, 401);
     assert.equal((await env.req(env.makeApp(iso1), '/api/board?period=today&key=secret-key-2')).status, 200);
 
-    // Trigger failure on settings write MUST roll back the entire usage_buckets INSERT atomically!
+    // Trigger failure on usage_buckets_changes write MUST roll back the entire usage_buckets INSERT atomically!
     const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
     env.d1.raw.exec(
-      `CREATE TEMP TRIGGER fail_rev_once BEFORE INSERT ON settings WHEN NEW.key = '${USAGE_BUCKETS_REV_KEY}' BEGIN SELECT RAISE(ABORT, 'injected rev trigger failure'); END;`,
+      `CREATE TEMP TRIGGER fail_chg_once BEFORE INSERT ON usage_buckets_changes BEGIN SELECT RAISE(ABORT, 'injected changelog trigger failure'); END;`,
     );
     try {
       await assert.rejects(
@@ -317,13 +370,13 @@ test('P1-01 regression: live auth/boardAccessMode/boardViewKey never bypassed & 
              VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 999999, 1000, 0, 0, 1, 1.0, ?)`,
             [env.bob.id, curHour, now],
           ),
-        /injected rev trigger failure/,
+        /injected changelog trigger failure/,
       );
     } finally {
-      env.d1.raw.exec('DROP TRIGGER IF EXISTS temp.fail_rev_once;');
+      env.d1.raw.exec('DROP TRIGGER IF EXISTS temp.fail_chg_once;');
     }
     const count = env.d1.raw.prepare('SELECT COUNT(*) AS n FROM usage_buckets').get().n;
-    assert.equal(count, 0, 'Atomic trigger rollback must prevent usage_buckets from committing without rev bump');
+    assert.equal(count, 0, 'Atomic trigger rollback must prevent usage_buckets from committing without changelog append');
   } finally {
     env.d1.close();
   }
@@ -687,20 +740,16 @@ test('P1-05 regression: rev mismatch re-reads full atomic snapshot so concurrent
     assert.equal(before.status, 200);
     assert.equal(before.data.lock.locked, false);
 
-    // 2. Isolate 2 writes a small Carol bucket -> bumps usage_buckets_rev so isolate 1 cache is stale
-    await env.req(env.makeApp(iso2), '/api/sync', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${carol.token}` },
-      body: {
-        deviceId: 'dev_Carol',
-        syncedAt: now + 1000,
-        usageThroughAt: now + 1000,
-        account: { emailHash: carol.hash },
-        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_100, outputTokens: 100_000, steps: 6 }],
-      },
-    });
+    // 2. Isolate 2 deletes a dummy bucket row (appending -1 delete sentinel) so isolate 1 must take the full-snapshot retry path
+    env.d1.raw
+      .prepare(
+        `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+         VALUES (?, 'dev_tmp', ?, 'cli', 'Gemini 4 Neon', 1, 1, 0, 0, 1, 0.001, ?)`,
+      )
+      .run(carol.id, curHour - 2 * DAY_MS, now + 1000);
+    env.d1.raw.prepare("DELETE FROM usage_buckets WHERE device_id = 'dev_tmp'").run();
 
-    // 3. Start Bob's /api/member/status on isolate 1 and pause right after its first batchRead (which saw 3 members + mismatched rev)
+    // 3. Start Bob's /api/member/status on isolate 1 and pause right after its first batchRead (which saw 3 members + -1 delete sentinel)
     pauseNextBoardRead = true;
     const interleavedPromise = env.req(env.makeApp(iso1), '/api/member/status', {
       headers: { Authorization: `Bearer ${env.bob.token}` },
@@ -784,18 +833,14 @@ test('P1-05 self-member lock tear regression: /api/member/status uses fresh snap
     assert.equal(before.data.lock.locked, true);
     assert.equal(before.data.lock.source, 'auto-cap');
 
-    // Isolate 2 writes a bucket so isolate 1 cache rev mismatches
-    await env.req(env.makeApp(iso2), '/api/sync', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${env.owner.token}` },
-      body: {
-        deviceId: 'dev_owner',
-        syncedAt: now + 1000,
-        usageThroughAt: now + 1000,
-        account: { emailHash: env.owner.hash },
-        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, outputTokens: 10_000, steps: 1 }],
-      },
-    });
+    // Isolate 2 triggers a -1 delete sentinel so isolate 1 must execute Attempt 2 full snapshot retry
+    env.d1.raw
+      .prepare(
+        `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+         VALUES (?, 'dev_tmp', ?, 'cli', 'Gemini 4 Neon', 1, 1, 0, 0, 1, 0.001, ?)`,
+      )
+      .run(env.owner.id, curHour - 2 * DAY_MS, now + 1000);
+    env.d1.raw.prepare("DELETE FROM usage_buckets WHERE device_id = 'dev_tmp'").run();
 
     // Pause Bob's /api/member/status right after first batchRead (auth saw dailyCapUsd=1, lock_mode='auto')
     pauseNextBoardRead = true;
@@ -867,23 +912,23 @@ test('P1-06 regression: DB-level triggers invalidate warm cache on delayed legac
     assert.equal(env.d1.stats.bucketRowsReturned, 0, 'Warm cache hit reads 0 base rows');
 
     // 2. Simulate an in-flight legacy v0.7.30 Worker committing over-cap usage directly to usage_buckets
-    //    at +93s WITHOUT touching settings.usage_buckets_rev -> DB trigger MUST bump rev atomically!
+    //    at +93s WITHOUT touching any cache metadata -> DB trigger MUST append to usage_buckets_changes atomically!
     clock = now + 93_000;
-    const revBefore = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY)?.value || '0';
+    const revBefore = Number(env.d1.raw.prepare('SELECT COALESCE(MAX(rev), 0) AS r FROM usage_buckets_changes').get()?.r || 0);
     env.d1.raw
       .prepare(
         `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
          VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 20000000, 5000000, 0, 0, 20, 50.0, ?)`,
       )
       .run(env.bob.id, curHour, clock);
-    const revAfter = env.d1.raw.prepare('SELECT value FROM settings WHERE key = ?').get(USAGE_BUCKETS_REV_KEY)?.value || '0';
-    assert.notEqual(revAfter, revBefore, 'DB trigger must bump usage_buckets_rev on raw/legacy INSERT');
+    const revAfter = Number(env.d1.raw.prepare('SELECT COALESCE(MAX(rev), 0) AS r FROM usage_buckets_changes').get()?.r || 0);
+    assert.ok(revAfter > revBefore, 'DB trigger must append usage_buckets_changes on raw/legacy INSERT');
 
-    // 3. At +94s, +5m, +1h: warm Worker MUST immediately detect rev bump and lock Bob!
+    // 3. At +94s, +5m, +1h: warm Worker MUST immediately pick up the delta and lock Bob!
     for (const deltaMs of [94_000, 5 * 60_000, 60 * 60_000]) {
       clock = now + deltaMs;
       const st = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
-      assert.equal(st.data.lock.locked, true, `DB trigger invalidation must lock Bob immediately at +${deltaMs}ms`);
+      assert.equal(st.data.lock.locked, true, `DB trigger delta must lock Bob immediately at +${deltaMs}ms`);
     }
 
     // 4. Emergency kill switch BUCKETS_CACHE_MODE='off' bypasses read cache cleanly
@@ -895,15 +940,32 @@ test('P1-06 regression: DB-level triggers invalidate warm cache on delayed legac
     assert.equal(offRes.data.lock.locked, true);
     assert.ok(env.d1.stats.bucketRowsReturned >= 1, 'BUCKETS_CACHE_MODE=off must read directly from D1');
 
-    // 5. Fail-safe: if any trigger is missing (e.g. unmigrated DB), cache MUST self-disable and never serve stale data
-    env.d1.raw.exec(`DROP TRIGGER ${USAGE_BUCKETS_REV_TRIGGER_NAMES[0]};`);
+    // 5. Fail-safe: if any trigger is missing on a fresh isolate (e.g. unmigrated DB), cache MUST self-disable
+    env.d1.raw.exec(`DROP TRIGGER ${USAGE_BUCKETS_CHG_TRIGGER_NAMES[0]};`);
+    const freshBinding = env.d1.createSecondaryIsolateBinding();
+    const freshWorkerReq = async (path, headers) => {
+      const res = await workerEntry.fetch(
+        new Request(`https://board.test${path}`, { method: 'GET', headers }),
+        { DB: freshBinding, AGY_FAMILY_ADMIN_KEY: 'admin-key-test' },
+      );
+      return { status: res.status, data: await res.json() };
+    };
     env.d1.resetStats();
-    const fallback1 = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    const fallback1 = await freshWorkerReq('/api/member/status', { Authorization: `Bearer ${env.bob.token}` });
     assert.equal(fallback1.data.lock.locked, true);
     env.d1.resetStats();
-    const fallback2 = await workerReq('/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    const fallback2 = await freshWorkerReq('/api/member/status', { Authorization: `Bearer ${env.bob.token}` });
     assert.equal(fallback2.data.lock.locked, true);
-    assert.ok(env.d1.stats.bucketRowsReturned >= 1, 'Missing trigger must force live D1 reads instead of caching');
+    assert.ok(env.d1.stats.fullBucketQueries >= 1, 'Missing trigger must force live D1 full reads instead of caching');
+
+    // Also verify missing settings trigger disables settings cache on a fresh isolate
+    env.d1.raw.exec(`DROP TRIGGER ${SETTINGS_REV_TRIGGER_NAMES[0]};`);
+    const freshBinding2 = env.d1.createSecondaryIsolateBinding();
+    const freshApp2 = env.makeApp(freshBinding2);
+    env.d1.resetStats();
+    await env.req(freshApp2, '/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    await env.req(freshApp2, '/api/member/status', { headers: { Authorization: `Bearer ${env.bob.token}` } });
+    assert.ok(env.d1.stats.fullSettingsQueries >= 2, 'Missing settings trigger must bypass settings cache');
   } finally {
     Date.now = origNow;
     env.d1.close();
@@ -1390,9 +1452,9 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
       assert.equal(backfill.data.acceptedBuckets, 1000);
       assert.ok(d1Calls <= 49, `Expected <= 49 D1 calls with webhook, got ${d1Calls}`);
 
-      // Also verify cold-start after a legacy isolate overwrote schema_version back to 2026-12-28.2:
-      // fresh Worker isolate must take the 1-batch trigger fast-path and still stay <= 49 D1 calls!
-      envHook.d1.raw.exec("UPDATE settings SET value = '2026-12-28.2' WHERE key = 'schema_version'");
+      // Also verify cold-start after a legacy v0.7.30 isolate overwrote schema_version back to 2026-12-29.1:
+      // fresh Worker isolate must take the 1-batch fast-path and still stay <= 49 D1 calls!
+      envHook.d1.raw.exec("UPDATE settings SET value = '2026-12-29.1' WHERE key = 'schema_version'");
       let coldCalls = 0;
       const coldBase = envHook.d1.createSecondaryIsolateBinding();
       const wrapCold = (p) => ({
@@ -1420,7 +1482,7 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
         incompleteSync: false,
         lookbackDays: 30,
         odometer: { dbFiles: 1, allTimeTokens: 5_700_000, allTimeSteps: 1001 },
-        client: { kind: 'cli', version: '0.7.30' },
+        client: { kind: 'cli', version: '0.7.31' },
         usageThroughAt: clock,
         subscriptionQuota: four(0.12, 0),
         buckets: Array.from({ length: 1000 }, (_, i) => ({
@@ -1437,7 +1499,7 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
       assert.ok(coldCalls <= 49, `Expected <= 49 D1 calls on cold-start after legacy schema_version reset, got ${coldCalls}`);
       assert.equal(
         envHook.d1.raw.prepare("SELECT value FROM settings WHERE key = 'schema_version'").get().value,
-        '2026-12-29.1',
+        '2026-12-30.1',
       );
     } finally {
       envHook.d1.close();
@@ -1445,6 +1507,64 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
   } finally {
     Date.now = origNow;
     globalThis.fetch = origFetch;
+    env.d1.close();
+  }
+});
+
+test('D1 v2 edge cases: changelog prune past cursor, corrupted snapshot fallback, and PK hour move sentinel', async () => {
+  const now = Date.UTC(2026, 11, 30, 10, 0, 0);
+  const env = await setupFamily(now);
+  try {
+    const h1 = Date.UTC(2026, 11, 29, 10, 0, 0);
+    const h2 = Date.UTC(2026, 11, 30, 9, 0, 0);
+    for (let i = 0; i < 15; i += 1) {
+      await env.db.run(
+        `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+         VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 500000, 50000, 0, 0, 5, 1.0, ?)`,
+        [env.bob.id, h1 - i * HOUR_MS, now],
+      );
+    }
+
+    // 1. Warm isolate 1 and persist snapshot
+    const iso1 = env.d1.binding;
+    const b1 = await env.req(env.makeApp(iso1), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(b1.status, 200);
+    const snapCount = env.d1.raw.prepare('SELECT COUNT(*) AS n FROM buckets_snapshot_chunks').get().n;
+    assert.equal(snapCount, 1);
+
+    // 2. Simulate changelog pruning past isolate 1's rev (insert >2005 changes + pruneStaleRecords)
+    const curMax = Number(env.d1.raw.prepare('SELECT COALESCE(MAX(rev), 0) AS r FROM usage_buckets_changes').get().r);
+    env.d1.raw.exec('BEGIN IMMEDIATE');
+    const ins = env.d1.raw.prepare('INSERT INTO usage_buckets_changes (bucket_hour_ms) VALUES (?)');
+    for (let i = 0; i < 2010; i += 1) ins.run(h2);
+    env.d1.raw.exec('COMMIT');
+    await env.db.run(
+      `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+       VALUES (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 2000000, 200000, 0, 0, 10, 5.0, ?)`,
+      [env.bob.id, h2, now + 1000],
+    );
+    await pruneStaleRecords(env.db, { now: now + 2000 });
+    const minAfterPrune = Number(env.d1.raw.prepare('SELECT COALESCE(MIN(rev), 0) AS r FROM usage_buckets_changes').get().r);
+    assert.ok(minAfterPrune > curMax + 1, 'pruneStaleRecords must trim older changelog rows beyond 2,000');
+
+    // Isolate 1 (stuck at curMax) must detect min_rev > baseRev + 1 and reload full snapshot accurately!
+    const b2 = await env.req(env.makeApp(iso1), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(b2.status, 200);
+    assert.ok(b2.data.cycleInfo.cycleUsedUsd > b1.data.cycleInfo.cycleUsedUsd, 'Pruned changelog must trigger full reload');
+
+    // 3. Corrupted snapshot chunk on disk must fail safe and fall back to full read on a cold isolate
+    env.d1.raw.exec("UPDATE buckets_snapshot_chunks SET payload = '!!!corrupt-base64!!!' WHERE chunk_idx = 0");
+    const isoColdCorrupt = env.d1.createSecondaryIsolateBinding();
+    const b3 = await env.req(env.makeApp(isoColdCorrupt), '/api/board?period=today', { headers: env.adminHeaders });
+    assert.equal(b3.status, 200);
+    assert.equal(b3.data.cycleInfo.cycleUsedUsd, b2.data.cycleInfo.cycleUsedUsd);
+
+    // 4. Direct SQL UPDATE changing bucket_hour_ms PK must append -1 sentinel and force reload
+    const beforeMoveMax = Number(env.d1.raw.prepare('SELECT COALESCE(MAX(rev), 0) AS r FROM usage_buckets_changes').get().r);
+    env.d1.raw.prepare('UPDATE usage_buckets SET bucket_hour_ms = ? WHERE bucket_hour_ms = ?').run(h2 + HOUR_MS, h2);
+    const moveRow = env.d1.raw.prepare('SELECT bucket_hour_ms FROM usage_buckets_changes WHERE rev > ? ORDER BY rev DESC LIMIT 1').get(beforeMoveMax);
+    assert.equal(Number(moveRow.bucket_hour_ms), -1, 'Primary-key bucket_hour_ms rewrite must append -1 sentinel');
+  } finally {
     env.d1.close();
   }
 });

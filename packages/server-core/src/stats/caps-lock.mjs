@@ -3,6 +3,7 @@
 
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { DEFAULT_SETTINGS, INTERNAL_SETTING_KEYS } from '../schema.mjs';
+import { loadCachedSettings } from './buckets-cache.mjs';
 import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
 
 export function computeCycleInfo({ now = Date.now(), timezoneOffsetMin = 480, cycleResetDay = 1 } = {}) {
@@ -200,6 +201,8 @@ export function getPeriodWindow(
 }
 
 export async function loadSettings(db, envDefaults = {}, { includePricing = true } = {}) {
+  const cached = await loadCachedSettings(db, envDefaults, { includePricing });
+  if (cached) return cached;
   const rows = await db.all(
     includePricing
       ? 'SELECT key, value FROM settings'

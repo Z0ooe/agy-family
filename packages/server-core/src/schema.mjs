@@ -28,21 +28,61 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-28.1 = independent device activity timestamps (#68).
 // 2026-12-28.2 = optional manual lock scope (#67).
 // 2026-12-29.1 = database-level usage_buckets_rev invalidation triggers.
-export const SCHEMA_VERSION = '2026-12-29.1';
+// 2026-12-30.1 = incremental usage_buckets_changes changelog, chunked D1 snapshot cache, and settings_meta rev triggers.
+export const SCHEMA_VERSION = '2026-12-30.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
 export const QUOTA_MULTIPLIERS_CALIBRATED_KEY = 'quota_multipliers_calibrated_v1';
 export const USAGE_BUCKETS_REV_KEY = 'usage_buckets_rev';
-export const USAGE_BUCKETS_REV_TRIGGER_NAMES = Object.freeze([
-  'trg_usage_buckets_rev_ins',
-  'trg_usage_buckets_rev_upd',
-  'trg_usage_buckets_rev_del',
+export const LEGACY_BUCKETS_REV_DROP_STATEMENTS = Object.freeze([
+  'DROP TRIGGER IF EXISTS trg_usage_buckets_rev_ins',
+  'DROP TRIGGER IF EXISTS trg_usage_buckets_rev_upd',
+  'DROP TRIGGER IF EXISTS trg_usage_buckets_rev_del',
+  "DELETE FROM settings WHERE key = 'usage_buckets_rev'",
 ]);
-export const USAGE_BUCKETS_REV_TRIGGER_STATEMENTS = Object.freeze([
-  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_ins AFTER INSERT ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
-  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_upd AFTER UPDATE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
-  "CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_rev_del AFTER DELETE ON usage_buckets BEGIN INSERT INTO settings (key, value, updated_at) VALUES ('usage_buckets_rev', '1', CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT), updated_at = MAX(settings.updated_at, excluded.updated_at); END",
+export const USAGE_BUCKETS_CHG_TRIGGER_NAMES = Object.freeze([
+  'trg_usage_buckets_chg_ins',
+  'trg_usage_buckets_chg_upd',
+  'trg_usage_buckets_chg_del',
+]);
+export const SETTINGS_REV_TRIGGER_NAMES = Object.freeze([
+  'trg_settings_rev_ins',
+  'trg_settings_rev_upd',
+  'trg_settings_rev_del',
+]);
+export const USAGE_BUCKETS_CHG_TRIGGER_STATEMENTS = Object.freeze([
+  'CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_chg_ins AFTER INSERT ON usage_buckets BEGIN INSERT INTO usage_buckets_changes (bucket_hour_ms) VALUES (NEW.bucket_hour_ms); END',
+  'CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_chg_upd AFTER UPDATE ON usage_buckets BEGIN INSERT INTO usage_buckets_changes (bucket_hour_ms) VALUES (CASE WHEN OLD.bucket_hour_ms != NEW.bucket_hour_ms THEN -1 ELSE NEW.bucket_hour_ms END); END',
+  'CREATE TRIGGER IF NOT EXISTS trg_usage_buckets_chg_del AFTER DELETE ON usage_buckets BEGIN INSERT INTO usage_buckets_changes (bucket_hour_ms) VALUES (-1); END',
+]);
+export const SETTINGS_REV_TRIGGER_STATEMENTS = Object.freeze([
+  "CREATE TRIGGER IF NOT EXISTS trg_settings_rev_ins AFTER INSERT ON settings BEGIN INSERT INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(id) DO UPDATE SET rev = settings_meta.rev + 1, updated_at = MAX(settings_meta.updated_at, excluded.updated_at); END",
+  "CREATE TRIGGER IF NOT EXISTS trg_settings_rev_upd AFTER UPDATE ON settings BEGIN INSERT INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(id) DO UPDATE SET rev = settings_meta.rev + 1, updated_at = MAX(settings_meta.updated_at, excluded.updated_at); END",
+  "CREATE TRIGGER IF NOT EXISTS trg_settings_rev_del AFTER DELETE ON settings BEGIN INSERT INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(id) DO UPDATE SET rev = settings_meta.rev + 1, updated_at = MAX(settings_meta.updated_at, excluded.updated_at); END",
+]);
+export const D1_V2_CACHE_TABLE_STATEMENTS = Object.freeze([
+  `CREATE TABLE IF NOT EXISTS usage_buckets_changes (
+    rev INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_hour_ms INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS buckets_snapshot_chunks (
+    chunk_idx INTEGER PRIMARY KEY,
+    snapshot_id TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    fetch_start INTEGER NOT NULL,
+    fetch_end INTEGER NOT NULL,
+    total_chunks INTEGER NOT NULL,
+    encoding TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS settings_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    rev INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  "INSERT OR IGNORE INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
 ]);
 export const INTERNAL_SETTING_KEYS = new Set([
   SCHEMA_VERSION_SETTING_KEY,
@@ -298,6 +338,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_member_tokens_member ON member_tokens (member_id, created_at DESC)`,
+  ...D1_V2_CACHE_TABLE_STATEMENTS,
 ]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -501,12 +542,17 @@ export async function ensureSchema(db) {
   // Create this only after upgrading old databases that lacked the column.
   await db.run('CREATE INDEX IF NOT EXISTS idx_quota_checkpoints_hour ON usage_buckets(bucket_hour_ms) WHERE quota_checkpoints IS NOT NULL');
 
-  // Install atomic DB-level triggers that bump `settings.usage_buckets_rev` on any write
-  // to `usage_buckets` (including in-flight legacy Workers and direct SQL).
+  // Drop legacy v1 triggers and install atomic DB-level v2 changelog & settings_meta triggers
+  // so every write (including in-flight legacy Workers and direct SQL) is tracked atomically.
+  const triggerSetupStmts = [
+    ...LEGACY_BUCKETS_REV_DROP_STATEMENTS,
+    ...USAGE_BUCKETS_CHG_TRIGGER_STATEMENTS,
+    ...SETTINGS_REV_TRIGGER_STATEMENTS,
+  ];
   if (typeof db.batch === 'function') {
-    await db.batch(USAGE_BUCKETS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })));
+    await db.batch(triggerSetupStmts.map((sql) => ({ sql, params: [] })));
   } else {
-    for (const sql of USAGE_BUCKETS_REV_TRIGGER_STATEMENTS) {
+    for (const sql of triggerSetupStmts) {
       await db.run(sql);
     }
   }
@@ -642,6 +688,13 @@ export async function pruneStaleRecords(
     { sql: 'UPDATE usage_buckets SET quota_checkpoints = NULL WHERE quota_checkpoints IS NOT NULL AND bucket_hour_ms < ?',
       params: [now - 15 * DAY_MS] },
   ];
+  const changelogPruneStmts = [
+    // Keep the most recent 2,000 changelog entries and NEVER delete MAX(rev).
+    {
+      sql: 'DELETE FROM usage_buckets_changes WHERE rev < COALESCE((SELECT MAX(rev) FROM usage_buckets_changes), 0) - 2000',
+      params: [],
+    },
+  ];
   const weeklySnapStmts = [
     {
       sql: 'UPDATE weekly_pool_snapshots SET sealed_at = cycle_reset_at, updated_at = ? WHERE sealed_at IS NULL AND cycle_reset_at <= ?',
@@ -655,6 +708,17 @@ export async function pruneStaleRecords(
     for (const s of stmts) {
       await db.run(s.sql, s.params);
     }
+  }
+  try {
+    if (typeof db.batch === 'function') {
+      await db.batch(changelogPruneStmts);
+    } else {
+      for (const s of changelogPruneStmts) {
+        await db.run(s.sql, s.params);
+      }
+    }
+  } catch (err) {
+    if (!/no such table/i.test(String(err?.message || err || ''))) throw err;
   }
   try {
     if (typeof db.batch === 'function') {
@@ -674,7 +738,7 @@ export async function pruneStaleRecords(
 // Only a missing settings table (brand-new database) falls through to full migration;
 // transient DB outages rethrow immediately so callers fail fast with 503 instead of
 // amplifying into concurrent DDL write storms.
-const PRIOR_SCHEMA_VERSION_BEFORE_TRIGGERS = '2026-12-28.2';
+const FAST_UPGRADE_PRIOR_VERSIONS = new Set(['2026-12-28.2', '2026-12-29.1']);
 
 export async function ensureSchemaVersioned(db) {
   let currentVersion = null;
@@ -685,12 +749,14 @@ export async function ensureSchemaVersioned(db) {
   } catch (err) {
     if (!isNoSuchTableError(err)) throw err;
   }
-  // Fast incremental upgrade path for 2026-12-28.2 -> 2026-12-29.1 (the sole schema delta
-  // is the 3 idempotent usage_buckets_rev triggers). Also covers the transition window where
-  // a legacy cold isolate resets schema_version back to 2026-12-28.2 after migration 0028.
-  if (currentVersion === PRIOR_SCHEMA_VERSION_BEFORE_TRIGGERS) {
+  // Fast incremental 1-batch upgrade path for 2026-12-28.2 / 2026-12-29.1 -> 2026-12-30.1.
+  // Also self-heals in 1 D1 call if a legacy cold isolate resets schema_version during deploy.
+  if (FAST_UPGRADE_PRIOR_VERSIONS.has(currentVersion)) {
     const fastStmts = [
-      ...USAGE_BUCKETS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
+      ...LEGACY_BUCKETS_REV_DROP_STATEMENTS.map((sql) => ({ sql, params: [] })),
+      ...D1_V2_CACHE_TABLE_STATEMENTS.map((sql) => ({ sql, params: [] })),
+      ...USAGE_BUCKETS_CHG_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
+      ...SETTINGS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
       {
         sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
               ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,

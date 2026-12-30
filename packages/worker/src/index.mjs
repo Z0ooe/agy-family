@@ -9,15 +9,10 @@ import {
   pruneStaleRecords,
   syncServerPricingCache,
 } from '../../server-core/src/index.mjs';
-import { ensureSchemaVersioned, USAGE_BUCKETS_REV_KEY } from '../../server-core/src/schema.mjs';
+import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 import {
-  clearBucketsCache,
-  extractPureBucketInsertRange,
-  extractVerifiedRevRow,
-  getWarmBucketsEntry,
-  isUsageBucketsMutationSql,
-  SELECT_BUCKETS_REV_SQL,
-  setPendingBucketsDelta,
+  isUsageBucketsDeleteSql,
+  noteBucketsBulkMutation,
 } from '../../server-core/src/stats/buckets-cache.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
@@ -35,7 +30,7 @@ function isBucketsReadCacheEnabled(env = {}) {
   return !['off', 'false', '0', 'write-only', 'disabled'].includes(mode);
 }
 
-export function createD1Adapter(d1, { readCache = true } = {}) {
+export function createD1Adapter(d1, { readCache = true, waitUntil = null } = {}) {
   if (!d1 || typeof d1.prepare !== 'function') {
     throw new Error('Cloudflare D1 binding "DB" is missing. Check wrangler.jsonc.');
   }
@@ -46,6 +41,7 @@ export function createD1Adapter(d1, { readCache = true } = {}) {
   const adapter = {
     d1Ref: d1,
     atomicBucketsRev: enableReadCache,
+    waitUntil: typeof waitUntil === 'function' ? waitUntil : null,
     async all(sql, params = []) {
       const res = await bindStmt(sql, params).all();
       return Array.isArray(res?.results) ? res.results : [];
@@ -55,11 +51,11 @@ export function createD1Adapter(d1, { readCache = true } = {}) {
       return row ?? null;
     },
     async run(sql, params = []) {
-      if (isUsageBucketsMutationSql(sql)) {
+      if (isUsageBucketsDeleteSql(sql)) {
         try {
           return await bindStmt(sql, params).run();
         } finally {
-          clearBucketsCache(adapter);
+          noteBucketsBulkMutation(adapter, [{ sql }]);
         }
       }
       return bindStmt(sql, params).run();
@@ -68,41 +64,12 @@ export function createD1Adapter(d1, { readCache = true } = {}) {
       if (!Array.isArray(statements) || statements.length === 0) return [];
       if (supportsAtomicBatch) {
         const prepared = statements.map((s) => bindStmt(s.sql, s.params || []));
-        const mutatesBuckets = statements.some((s) => isUsageBucketsMutationSql(s?.sql));
-        if (!mutatesBuckets) {
-          return d1.batch(prepared);
-        }
-        const baseEntry = enableReadCache ? getWarmBucketsEntry(adapter) : null;
-        const pureRange = baseEntry ? extractPureBucketInsertRange(statements) : null;
         try {
-          if (baseEntry && pureRange) {
-            const results = await d1.batch([
-              bindStmt(SELECT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY]),
-              ...prepared,
-              bindStmt(SELECT_BUCKETS_REV_SQL, [USAGE_BUCKETS_REV_KEY]),
-            ]);
-            const prevRev = extractVerifiedRevRow(results[0]?.results?.[0]);
-            const afterRev = extractVerifiedRevRow(results[statements.length + 1]?.results?.[0]);
-            if (prevRev !== null && afterRev !== null && prevRev === baseEntry.rev) {
-              if (afterRev !== prevRev) {
-                setPendingBucketsDelta(adapter, {
-                  nextRev: afterRev,
-                  minDirtyHour: pureRange.minDirtyHour,
-                  maxDirtyHour: pureRange.maxDirtyHour,
-                  baseEntry,
-                });
-              }
-              // When afterRev === prevRev (0 rows changed by guarded UPSERT), keep baseEntry warm.
-            } else {
-              clearBucketsCache(adapter);
-            }
-            return results.slice(1, statements.length + 1);
-          }
           const results = await d1.batch(prepared);
-          clearBucketsCache(adapter);
+          noteBucketsBulkMutation(adapter, statements);
           return results;
         } catch (err) {
-          clearBucketsCache(adapter);
+          noteBucketsBulkMutation(adapter, statements);
           throw err;
         }
       }
@@ -186,7 +153,7 @@ function dbInitErrorResponse(request, publicBaseUrl = '') {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const publicBaseUrl = String(env?.PUBLIC_BASE_URL || '').trim();
     // Preflight never touches D1, so it must keep answering 204 even while the database
     // is unbound/unavailable or a cold isolate is still migrating.
@@ -205,7 +172,8 @@ export default {
 
     let db;
     try {
-      db = createD1Adapter(env?.DB, { readCache: isBucketsReadCacheEnabled(env) });
+      const waitUntil = ctx && typeof ctx.waitUntil === 'function' ? (p) => ctx.waitUntil(p) : null;
+      db = createD1Adapter(env?.DB, { readCache: isBucketsReadCacheEnabled(env), waitUntil });
       await ensureMigratedOnce(env.DB, db);
     } catch (err) {
       console.error('[agy-family] init failed', err);
