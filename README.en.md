@@ -70,6 +70,8 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 ## Quick Start (Node.js ≥ 22.13)
 
+**Upgrading to v0.7.32** — Run `agy-family update` and `agy-family sync --no-probe` on affected devices. The updated CLI takes over queued uploads. Restart any `agy-family sync --watch` process started with v0.7.31 or earlier once, using the same options. Members keep their enrollment. Update the board to apply the version reporting and alert fixes. No new database migration is required from v0.7.31.
+
 **Upgrading to v0.7.31** — On devices affected by stalled original IDE uploads or Homebrew Node upgrades, run `agy-family update` followed by `agy-family sync`. The updater refreshes enabled hooks. After a manual npm installation, use `agy-family hook on` to refresh commands. On macOS, a stable Homebrew path is used only when it resolves to the current Node binary.
 
 Members keep their enrollment without deploying a board. Cloudflare Workers managers should update the existing Worker for the webhook delivery fix. There are no new database migrations since v0.7.30.
@@ -168,6 +170,14 @@ agy-family sync --dry-run --no-probe
 Expand **Device activity** under a member to compare usage coverage, the last complete scan, its successful upload, the trigger and the device’s last verified quota observation. The next successful sync reports the previous pre-invocation check and policy receipt. Missing signals show as unknown. The new fields carry only timestamps and a predefined trigger.
 
 Online status indicates recent contact. The sync interval controls upload frequency. `Stop` needs a turn to finish, and `sync --watch` needs a running process. Run `agy-family doctor --offline` on the device to inspect local activity. Only clients running `PreInvocation` can block before sending. A Stop-only plugin handles uploads.
+
+#### An older version still appears after an upgrade
+
+On the affected device, run `agy-family --version` and `agy-family sync --no-probe`. The updated CLI takes over pending Stop uploads when hooks are enabled. Check the queue with `agy-family doctor --offline`. Keep the local ledger and queue files.
+
+If you started `agy-family sync --watch` with v0.7.31 or earlier, restart it once with the same arguments after upgrading. Watchers started with the updated CLI load subsequent upgrades on the next scheduled sync.
+
+An older background process can report just after a newer foreground sync on the same device. The board records a qualifying first occurrence as informational. Repeated or manual downgrades still raise warnings, and the minimum version remains enforced.
 
 #### Original IDE online with no new usage
 
