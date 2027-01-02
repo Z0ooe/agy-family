@@ -29,7 +29,9 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-28.2 = optional manual lock scope (#67).
 // 2026-12-29.1 = database-level usage_buckets_rev invalidation triggers.
 // 2026-12-30.1 = incremental usage_buckets_changes changelog, chunked D1 snapshot cache, and settings_meta rev triggers.
-export const SCHEMA_VERSION = '2026-12-30.1';
+// 2026-12-31.1 = weekly_pool_snapshots.segments_json to accumulate mid-cycle resets under the same resetAt.
+// 2026-12-31.2 = immutable monthly billing statements (#75).
+export const SCHEMA_VERSION = '2026-12-31.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -61,6 +63,15 @@ export const SETTINGS_REV_TRIGGER_STATEMENTS = Object.freeze([
   "CREATE TRIGGER IF NOT EXISTS trg_settings_rev_upd AFTER UPDATE ON settings BEGIN INSERT INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(id) DO UPDATE SET rev = settings_meta.rev + 1, updated_at = MAX(settings_meta.updated_at, excluded.updated_at); END",
   "CREATE TRIGGER IF NOT EXISTS trg_settings_rev_del AFTER DELETE ON settings BEGIN INSERT INTO settings_meta (id, rev, updated_at) VALUES (1, 1, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ON CONFLICT(id) DO UPDATE SET rev = settings_meta.rev + 1, updated_at = MAX(settings_meta.updated_at, excluded.updated_at); END",
 ]);
+export const BILLING_STATEMENTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS billing_statements (
+    start_ms INTEGER PRIMARY KEY,
+    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+    confirmed_at INTEGER NOT NULL,
+    timezone_offset_min INTEGER NOT NULL,
+    usage_stamp TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL
+  )`;
+
 export const D1_V2_CACHE_TABLE_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS usage_buckets_changes (
     rev INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,12 +291,14 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     total_tokens INTEGER NOT NULL DEFAULT 0,
     total_steps INTEGER NOT NULL DEFAULT 0,
     member_shares_json TEXT NOT NULL,
+    segments_json TEXT,
     observed_at INTEGER NOT NULL,
     sealed_at INTEGER,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (pool, cycle_reset_at)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_reset ON weekly_pool_snapshots (cycle_reset_at DESC)`,
+  BILLING_STATEMENTS_TABLE_SQL,
   `CREATE TABLE IF NOT EXISTS subscription_quotas (
     scope TEXT PRIMARY KEY,
     member_id TEXT,
@@ -355,6 +368,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   poolTotalCredits: 0,
   monthlyPlanCost: 0,
   monthlyPlanCurrency: 'USD',
+  billingEnabled: false,
   customPricing: null,
   quotaMultipliers: null,
   pricingCache: null,
@@ -429,6 +443,12 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
     [
       ['downgraded_at', 'ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER'],
       ['retired_at', 'ALTER TABLE member_devices ADD COLUMN retired_at INTEGER'],
+    ],
+  ],
+  [
+    'weekly_pool_snapshots',
+    [
+      ['segments_json', 'ALTER TABLE weekly_pool_snapshots ADD COLUMN segments_json TEXT'],
     ],
   ],
 ]);
@@ -636,6 +656,7 @@ export async function ensureSchema(db) {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const USAGE_RETENTION_MS = 732 * DAY_MS;
 
 // Atomically prune expired `quota_drop_snapshots` while NEVER deleting evidence that an
 // active (<100%) weekly subscription pool still depends on. Evaluating the cutoff inside
@@ -670,7 +691,7 @@ export async function pruneStaleRecords(
     alertLogTtlMs = 60 * DAY_MS,
     quotaSnapshotsTtlMs = 30 * DAY_MS,
     integrityEventsTtlMs = 90 * DAY_MS,
-    usageBucketsTtlMs = 732 * DAY_MS,
+    usageBucketsTtlMs = USAGE_RETENTION_MS,
     weeklySnapshotsTtlMs = 180 * DAY_MS,
   } = {},
 ) {
@@ -738,7 +759,7 @@ export async function pruneStaleRecords(
 // Only a missing settings table (brand-new database) falls through to full migration;
 // transient DB outages rethrow immediately so callers fail fast with 503 instead of
 // amplifying into concurrent DDL write storms.
-const FAST_UPGRADE_PRIOR_VERSIONS = new Set(['2026-12-28.2', '2026-12-29.1']);
+const FAST_UPGRADE_PRIOR_VERSIONS = new Set(['2026-12-28.2', '2026-12-29.1', '2026-12-30.1']);
 
 export async function ensureSchemaVersioned(db) {
   let currentVersion = null;
@@ -749,26 +770,43 @@ export async function ensureSchemaVersioned(db) {
   } catch (err) {
     if (!isNoSuchTableError(err)) throw err;
   }
-  // Fast incremental 1-batch upgrade path for 2026-12-28.2 / 2026-12-29.1 -> 2026-12-30.1.
-  // Also self-heals in 1 D1 call if a legacy cold isolate resets schema_version during deploy.
-  if (FAST_UPGRADE_PRIOR_VERSIONS.has(currentVersion)) {
-    const fastStmts = [
-      ...LEGACY_BUCKETS_REV_DROP_STATEMENTS.map((sql) => ({ sql, params: [] })),
-      ...D1_V2_CACHE_TABLE_STATEMENTS.map((sql) => ({ sql, params: [] })),
-      ...USAGE_BUCKETS_CHG_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
-      ...SETTINGS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
-      {
-        sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-              ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        params: [SCHEMA_VERSION_SETTING_KEY, SCHEMA_VERSION, Date.now()],
-      },
-    ];
-    if (typeof db.batch === 'function') {
-      await db.batch(fastStmts);
-    } else {
-      for (const s of fastStmts) await db.run(s.sql, s.params);
+  // Fast incremental upgrade path for 2026-12-28.2 / 2026-12-29.1 / 2026-12-30.1 -> 2026-12-31.2.
+  // Also self-heals in <= 3 D1 calls if a legacy cold isolate resets schema_version during deploy.
+  if (FAST_UPGRADE_PRIOR_VERSIONS.has(currentVersion) && typeof db.all === 'function') {
+    let snapInfo = null;
+    try {
+      snapInfo = await db.all("PRAGMA table_info('weekly_pool_snapshots')");
+    } catch {
+      snapInfo = null;
     }
-    return true;
+    if (Array.isArray(snapInfo) && snapInfo.length > 0) {
+      const hasSegmentsCol = snapInfo.some((col) => col?.name === 'segments_json');
+      if (!hasSegmentsCol) {
+        try {
+          await db.run('ALTER TABLE weekly_pool_snapshots ADD COLUMN segments_json TEXT');
+        } catch (err) {
+          if (!isDuplicateColumnError(err)) throw err;
+        }
+      }
+      const fastStmts = [
+        ...LEGACY_BUCKETS_REV_DROP_STATEMENTS.map((sql) => ({ sql, params: [] })),
+        ...D1_V2_CACHE_TABLE_STATEMENTS.map((sql) => ({ sql, params: [] })),
+        ...USAGE_BUCKETS_CHG_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
+        ...SETTINGS_REV_TRIGGER_STATEMENTS.map((sql) => ({ sql, params: [] })),
+        { sql: BILLING_STATEMENTS_TABLE_SQL, params: [] },
+        {
+          sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          params: [SCHEMA_VERSION_SETTING_KEY, SCHEMA_VERSION, Date.now()],
+        },
+      ];
+      if (typeof db.batch === 'function') {
+        await db.batch(fastStmts);
+      } else {
+        for (const s of fastStmts) await db.run(s.sql, s.params);
+      }
+      return true;
+    }
   }
   await ensureSchema(db);
   await db.run(

@@ -5,6 +5,7 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import {
   ensureSchemaVersioned,
   pruneStaleRecords,
+  SCHEMA_VERSION,
   SETTINGS_REV_TRIGGER_NAMES,
   USAGE_BUCKETS_CHG_TRIGGER_NAMES,
   USAGE_BUCKETS_REV_KEY,
@@ -1499,7 +1500,7 @@ test('P1-07 regression: 1,000-bucket backfill with cross-isolate mismatch, full 
       assert.ok(coldCalls <= 49, `Expected <= 49 D1 calls on cold-start after legacy schema_version reset, got ${coldCalls}`);
       assert.equal(
         envHook.d1.raw.prepare("SELECT value FROM settings WHERE key = 'schema_version'").get().value,
-        '2026-12-30.1',
+        SCHEMA_VERSION,
       );
     } finally {
       envHook.d1.close();
@@ -1791,6 +1792,95 @@ test('Carbon P1-02 regression: credits reconciliation reuses cached buckets (0 e
   } finally {
     Date.now = origNow;
     globalThis.fetch = origFetch;
+    env.d1.close();
+  }
+});
+
+test('v0.7.33 merge: 2026-12-30.1 fast-upgrade path (migrated D1 & runtime SQLite) and billingEnabled via D1 v2 cache', async () => {
+  const now = Date.UTC(2026, 11, 31, 10, 0, 0);
+  const env = await setupFamily(now);
+  try {
+    // 1. Migrated D1 fast-upgrade from 2026-12-30.1 -> SCHEMA_VERSION in <= 3 D1 calls
+    env.d1.raw.exec("UPDATE settings SET value = '2026-12-30.1' WHERE key = 'schema_version'");
+    let fastCalls = 0;
+    const base = env.d1.createSecondaryIsolateBinding();
+    const wrap = (p) => ({
+      sql: p.sql,
+      bound: p.bound,
+      bind: (...a) => wrap(p.bind(...a)),
+      async first() { fastCalls += 1; return p.first(); },
+      async all() { fastCalls += 1; return p.all(); },
+      async run() { fastCalls += 1; return p.run(); },
+    });
+    const meteredDb = createD1Adapter({
+      prepare(sql) { return wrap(base.prepare(sql)); },
+      async batch(stmts) { fastCalls += 1; return base.batch(stmts); },
+    });
+    assert.equal(await ensureSchemaVersioned(meteredDb), true);
+    assert.ok(fastCalls <= 3, `Expected <= 3 D1 calls for migrated 2026-12-30.1 fast-upgrade, got ${fastCalls}`);
+    assert.equal(await ensureSchemaVersioned(meteredDb), false);
+    assert.equal(
+      env.d1.raw.prepare("SELECT value FROM settings WHERE key = 'schema_version'").get().value,
+      SCHEMA_VERSION,
+    );
+
+    // 2. Runtime SQLite upgrade from 2026-12-30.1 missing segments_json & billing_statements
+    const legacyD1 = createInstrumentedD1();
+    try {
+      const legacyDb = createD1Adapter(legacyD1.binding);
+      await ensureSchemaVersioned(legacyDb);
+      legacyD1.raw.exec('DROP TABLE billing_statements');
+      legacyD1.raw.exec('ALTER TABLE weekly_pool_snapshots DROP COLUMN segments_json');
+      legacyD1.raw.exec("UPDATE settings SET value = '2026-12-30.1' WHERE key = 'schema_version'");
+      assert.equal(await ensureSchemaVersioned(legacyDb), true);
+      assert.equal(await ensureSchemaVersioned(legacyDb), false);
+      const cols = legacyD1.raw.prepare("PRAGMA table_info('weekly_pool_snapshots')").all().map((c) => c.name);
+      assert.ok(cols.includes('segments_json'), 'fast-upgrade must add weekly_pool_snapshots.segments_json');
+      assert.equal(legacyD1.raw.prepare('SELECT count(*) AS n FROM billing_statements').get().n, 0);
+      assert.equal(
+        legacyD1.raw.prepare("SELECT value FROM settings WHERE key = 'schema_version'").get().value,
+        SCHEMA_VERSION,
+      );
+    } finally {
+      legacyD1.close();
+    }
+
+    // 3. billingEnabled through warm & cross-isolate D1 v2 buckets cache ignores period/source filters
+    const patchRes = await env.req(env.makeApp(), '/api/admin/settings', {
+      method: 'PATCH',
+      headers: env.adminHeaders,
+      body: { billingEnabled: true, monthlyPlanCost: 100, monthlyPlanCurrency: 'USD', cycleResetDay: 1 },
+    });
+    assert.equal(patchRes.status, 200);
+
+    const hToday = Date.UTC(2026, 11, 31, 8, 0, 0);
+    const hPrev = Date.UTC(2026, 11, 20, 8, 0, 0);
+    await env.db.run(
+      `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+       VALUES (?, 'dev_owner', ?, 'desktop', 'Gemini 4 Neon', 1000000, 100000, 0, 0, 5, 2.0, ?),
+              (?, 'dev_bob', ?, 'cli', 'Gemini 4 Neon', 3000000, 300000, 0, 0, 10, 6.0, ?)`,
+      [env.owner.id, hPrev, now, env.bob.id, hToday, now],
+    );
+
+    const appWarm = env.makeApp();
+    const coldRes = await env.req(appWarm, '/api/board?period=today&source=all');
+    assert.equal(coldRes.status, 200);
+    assert.equal(coldRes.data.billing?.totalMinor, 10000);
+    assert.equal(coldRes.data.billing?.hasUsage, true);
+    const byId = Object.fromEntries(coldRes.data.billing.members.map((m) => [m.id, m.amountMinor]));
+    assert.equal(byId[env.owner.id], 2500);
+    assert.equal(byId[env.bob.id], 7500);
+
+    // Filtered source=cli and period=yesterday on warm cache must keep identical all-source billing split
+    const filteredRes = await env.req(appWarm, '/api/board?period=yesterday&source=cli');
+    assert.equal(filteredRes.status, 200);
+    assert.deepEqual(filteredRes.data.billing, coldRes.data.billing);
+
+    // Fresh secondary isolate must hydrate identically from snapshot/delta cache
+    const secondRes = await env.req(env.makeApp(env.d1.createSecondaryIsolateBinding()), '/api/board?period=today&source=all');
+    assert.equal(secondRes.status, 200);
+    assert.deepEqual(secondRes.data.billing, coldRes.data.billing);
+  } finally {
     env.d1.close();
   }
 });
